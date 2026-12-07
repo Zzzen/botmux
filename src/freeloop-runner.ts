@@ -2,7 +2,7 @@
 /** Long-lived Botmux framed stdin/OSC bridge around FreeLoop's generic ACP v1 server (`freeloop acp`). */
 import { delimiter, dirname, resolve } from 'node:path';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
-import { runFreeLoopAcp } from './services/freeloop-acp.js';
+import { runFreeLoopAcp, type FreeLoopAcpController } from './services/freeloop-acp.js';
 
 const FRAME_PREFIX = '::botmux-freeloop:';
 const output = new RunnerControlWriter();
@@ -44,12 +44,31 @@ const nativeEnv: NodeJS.ProcessEnv = {
     : {}),
 };
 
+interface QueuedTurn {
+  content: string;
+  turnId?: string;
+  dispatchAttempt?: number;
+}
+
+interface SteeredTurnRecord {
+  turnId: string;
+  dispatchAttempt?: number;
+}
+
+interface ActiveTurnState {
+  turn: QueuedTurn;
+  controller: AbortController;
+  acp?: FreeLoopAcpController;
+  steeredTurns: SteeredTurnRecord[];
+  steerChain: Promise<void>;
+}
+
 let nativeSessionId = values.get('--native-session-id');
-let active: AbortController | undefined;
+let active: ActiveTurnState | undefined;
 let processing = false;
 let closing = false;
 let buffer = '';
-const queue: Array<{ content: string; turnId?: string; dispatchAttempt?: number }> = [];
+const queue: QueuedTurn[] = [];
 
 let displayLineStart = true;
 
@@ -81,7 +100,13 @@ async function drain(): Promise<void> {
       const turn = queue.shift()!;
       const startedAtMs = Date.now();
       const controller = new AbortController();
-      active = controller;
+      const currentTurn: ActiveTurnState = {
+        turn,
+        controller,
+        steeredTurns: [],
+        steerChain: Promise.resolve(),
+      };
+      active = currentTurn;
       const turnTimer = timeoutMs
         ? setTimeout(() => controller.abort('turn_budget_exhausted'), timeoutMs)
         : undefined;
@@ -95,10 +120,21 @@ async function drain(): Promise<void> {
           sessionsDir,
           nativeSessionId,
           model: values.get('--model'),
+          onController(acp) {
+            currentTurn.acp = acp;
+          },
           onSession(id) {
-            if (nativeSessionId === id) return;
-            nativeSessionId = id;
-            output.marker('thread', { threadId: id });
+            if (nativeSessionId !== id) {
+              nativeSessionId = id;
+              output.marker('thread', { threadId: id });
+            }
+            if (turn.turnId) {
+              output.marker('turn_started', {
+                turnId: turn.turnId,
+                ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+                nativeSessionId: id,
+              });
+            }
           },
           onText: displayChunk,
           onTool(title) {
@@ -107,6 +143,8 @@ async function drain(): Promise<void> {
             finishDisplay();
           },
         }, controller.signal);
+        await currentTurn.steerChain;
+        if (active === currentTurn) active = undefined;
         finishDisplay();
         if (!closing) {
           output.marker('final', {
@@ -114,11 +152,14 @@ async function drain(): Promise<void> {
             ...(result.usage ? { usage: result.usage } : {}),
             ...(turn.turnId ? { turnId: turn.turnId } : {}),
             ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+            ...(currentTurn.steeredTurns.length > 0 ? { steeredTurns: currentTurn.steeredTurns } : {}),
             startedAtMs,
             completedAtMs: Date.now(),
           });
         }
       } catch (error) {
+        await currentTurn.steerChain;
+        if (active === currentTurn) active = undefined;
         if (!closing) {
           const errorCode = controller.signal.reason === 'turn_budget_exhausted'
             ? 'turn_budget_exhausted'
@@ -138,13 +179,14 @@ async function drain(): Promise<void> {
             errorCode,
             ...(turn.turnId ? { turnId: turn.turnId } : {}),
             ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+            ...(currentTurn.steeredTurns.length > 0 ? { steeredTurns: currentTurn.steeredTurns } : {}),
             startedAtMs,
             completedAtMs: Date.now(),
           });
         }
       } finally {
         if (turnTimer) clearTimeout(turnTimer);
-        active = undefined;
+        if (active === currentTurn) active = undefined;
       }
       finishDisplay();
       if (!closing) output.line('›');
@@ -152,6 +194,7 @@ async function drain(): Promise<void> {
   } finally {
     processing = false;
     if (closing) process.exit(0);
+    else if (queue.length) void drain();
   }
 }
 
@@ -175,11 +218,47 @@ function receive(line: string): void {
       ? frame.replyTurnId : undefined;
     const dispatchAttempt = 'replyDispatchAttempt' in frame && typeof frame.replyDispatchAttempt === 'number'
       ? frame.replyDispatchAttempt : undefined;
-    queue.push({
+    const incoming: QueuedTurn = {
       content: frame.content,
       ...(replyTurnId ? { turnId: replyTurnId } : {}),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
-    });
+    };
+    const target = active;
+    if (target && !target.controller.signal.aborted && target.acp) {
+      target.steerChain = target.steerChain.then(async () => {
+        if (closing) return;
+        const accepted = active === target && !target.controller.signal.aborted && target.acp
+          ? await target.acp.steer(incoming.content)
+          : false;
+        if (accepted && active === target && !closing) {
+          if (incoming.turnId) {
+            target.steeredTurns.push({
+              turnId: incoming.turnId,
+              ...(incoming.dispatchAttempt !== undefined ? { dispatchAttempt: incoming.dispatchAttempt } : {}),
+            });
+            if (target.turn.turnId) {
+              output.marker('steer_accepted', {
+                turnId: incoming.turnId,
+                ...(incoming.dispatchAttempt !== undefined ? { dispatchAttempt: incoming.dispatchAttempt } : {}),
+                hostTurnId: target.turn.turnId,
+                ...(target.turn.dispatchAttempt !== undefined ? { hostDispatchAttempt: target.turn.dispatchAttempt } : {}),
+                ...(nativeSessionId ? { nativeSessionId } : {}),
+              });
+            }
+          }
+          finishDisplay();
+          displayChunk('[steer] injected follow-up into active turn');
+          finishDisplay();
+          return;
+        }
+        if (!closing && queue.length < 16) {
+          queue.push(incoming);
+          void drain();
+        }
+      });
+      return;
+    }
+    queue.push(incoming);
     void drain();
   } catch {
     output.line('[FreeLoop] invalid input frame');
@@ -189,14 +268,14 @@ function receive(line: string): void {
 function close(): void {
   closing = true;
   queue.length = 0;
-  active?.abort();
+  active?.controller.abort();
   if (!processing) process.exit(0);
 }
 
 process.on('SIGTERM', close);
 process.on('SIGHUP', close);
 process.on('SIGINT', () => {
-  if (active) active.abort();
+  if (active) active.controller.abort();
   else close();
 });
 
@@ -205,7 +284,7 @@ process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk: string) => {
   for (const ch of chunk) {
     if (ch === '\x03') {
-      active?.abort();
+      active?.controller.abort();
       buffer = '';
     } else if (ch === '\r' || ch === '\n') {
       const line = buffer;

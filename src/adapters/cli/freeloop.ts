@@ -153,7 +153,8 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
     },
     runnerFramedInput: true,
     reliableTurnTerminal: true,
-    supportsTypeAhead: false,
+    // FreeLoop ACP supports mid-turn `session/steer` (with sequential queue fallback).
+    supportsTypeAhead: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[FreeLoop\] running…/,
     staticBusyClearPattern: /^›\r?$/m,

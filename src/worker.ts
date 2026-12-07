@@ -32439,6 +32439,63 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
 
+  if (kind === 'turn_started' && lastInitConfig?.cliId === 'freeloop') {
+    const startedTurnId = typeof payload.turnId === 'string' && payload.turnId ? payload.turnId : undefined;
+    const startedAttempt = typeof payload.dispatchAttempt === 'number' && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
+      ? payload.dispatchAttempt : undefined;
+    const startedNativeSessionId = typeof payload.nativeSessionId === 'string' && payload.nativeSessionId
+      ? payload.nativeSessionId : undefined;
+    if (!startedTurnId) return false;
+    const matchesCurrent = startedTurnId === currentBotmuxTurnId
+      && (startedAttempt === undefined || startedAttempt === currentBotmuxDispatchAttempt);
+    const matchedQueued = !matchesCurrent
+      ? queuedTypeAheadTurns.find(q => q.turnId === startedTurnId && (startedAttempt === undefined || q.dispatchAttempt === startedAttempt))
+      : undefined;
+    if (!matchesCurrent && !matchedQueued) return false;
+    acknowledgeNativeInputConsumed(
+      startedTurnId,
+      'freeloop_acp_prompt',
+      startedNativeSessionId,
+      undefined,
+      matchesCurrent ? currentBotmuxDispatchAttempt : matchedQueued!.dispatchAttempt,
+    );
+    return true;
+  }
+
+  if (kind === 'steer_accepted' && lastInitConfig?.cliId === 'freeloop') {
+    const steeredTurnId = typeof payload.turnId === 'string' && payload.turnId ? payload.turnId : undefined;
+    const hostTurnId = typeof payload.hostTurnId === 'string' && payload.hostTurnId ? payload.hostTurnId : undefined;
+    const steeredAttempt = typeof payload.dispatchAttempt === 'number' && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
+      ? payload.dispatchAttempt : undefined;
+    const hostAttempt = typeof payload.hostDispatchAttempt === 'number' && Number.isInteger(payload.hostDispatchAttempt) && payload.hostDispatchAttempt >= 0
+      ? payload.hostDispatchAttempt : undefined;
+    const steeredNativeSessionId = typeof payload.nativeSessionId === 'string' && payload.nativeSessionId
+      ? payload.nativeSessionId : undefined;
+    if (!steeredTurnId || !hostTurnId || steeredTurnId === hostTurnId) return false;
+    if (hostTurnId !== currentBotmuxTurnId) return false;
+    if (hostAttempt !== undefined && hostAttempt !== currentBotmuxDispatchAttempt) return false;
+    const matchedQueued = queuedTypeAheadTurns.find(q =>
+      q.turnId === steeredTurnId && (steeredAttempt === undefined || q.dispatchAttempt === steeredAttempt));
+    if (!matchedQueued) return false;
+    acknowledgeNativeInputConsumed(
+      steeredTurnId,
+      'freeloop_acp_steer',
+      steeredNativeSessionId,
+      undefined,
+      matchedQueued.dispatchAttempt,
+      {
+        hostTurnId,
+        ...(currentBotmuxDispatchAttempt !== undefined ? { hostDispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+      },
+    );
+    send({
+      type: 'steer_accepted',
+      appTurnId: hostTurnId,
+      turnId: steeredTurnId,
+    });
+    return true;
+  }
+
   if (kind === 'thinking' && isCodexAppCliId(lastInitConfig?.cliId)) {
     const marker = normalizeCodexAppCotMarker(payload);
     if (!marker) {
@@ -33104,9 +33161,68 @@ async function handleTrustedCodexAppMarker(
     // clamps it to now, so a skewed runner cannot mint a future completion.
     // A native gateway's core settles a silent runner final through this flag
     // (appRunnerSilenceDisposition); every other process passes undefined, as before.
-    emitTurnTerminal(turnId, outcome.status, outcome.errorCode, dispatchAttempt, appRunnerSilenceDisposition({
+    const silenceDisposition = appRunnerSilenceDisposition({
       finalContent, status: outcome.status, nativeGatewayCore: isNativeGatewayCoreProcess(), cliId: lastInitConfig?.cliId,
-    }), undefined, completedAtMs);
+    });
+    const freeloopSteeredMembers: Array<{ turnId: string; dispatchAttempt?: number }> = [];
+    if (lastInitConfig?.cliId === 'freeloop' && Array.isArray(payload.steeredTurns)) {
+      const seen = new Set<string>();
+      for (const raw of payload.steeredTurns) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const rec = raw as Record<string, unknown>;
+        const memberTurnId = typeof rec.turnId === 'string' && rec.turnId ? rec.turnId : undefined;
+        const memberAttempt = typeof rec.dispatchAttempt === 'number' && Number.isInteger(rec.dispatchAttempt) && rec.dispatchAttempt >= 0
+          ? rec.dispatchAttempt : undefined;
+        if (!memberTurnId || memberTurnId === turnId) continue;
+        const matched = queuedTypeAheadTurns.find(q =>
+          q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt));
+        if (!matched) continue;
+        const dedupKey = `${matched.turnId}\0${matched.dispatchAttempt ?? ''}`;
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+        freeloopSteeredMembers.push({
+          turnId: matched.turnId,
+          ...(matched.dispatchAttempt !== undefined ? { dispatchAttempt: matched.dispatchAttempt } : {}),
+        });
+      }
+    }
+    emitTurnTerminal(
+      turnId,
+      outcome.status,
+      outcome.errorCode,
+      dispatchAttempt,
+      silenceDisposition,
+      undefined,
+      completedAtMs,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      freeloopSteeredMembers.length > 0
+        ? { absorbedTurnIds: freeloopSteeredMembers.map(member => member.turnId) }
+        : undefined,
+    );
+    for (const member of freeloopSteeredMembers) {
+      inflightInputs.retireTurn(member.turnId);
+      emitTurnTerminal(
+        member.turnId,
+        outcome.status,
+        outcome.errorCode,
+        member.dispatchAttempt,
+        silenceDisposition,
+        undefined,
+        completedAtMs,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          absorbedIntoTurnId: turnId,
+          ...(dispatchAttempt !== undefined ? { absorbedIntoDispatchAttempt: dispatchAttempt } : {}),
+          absorbedCoverage: 'host_execution',
+        },
+      );
+    }
     return true;
   }
   rejectCodexAppControlMarker(`unsupported signed ${kind}`);

@@ -11,6 +11,11 @@ export interface FreeLoopUsage {
   cacheCreateTokens: number;
 }
 
+export interface FreeLoopAcpController {
+  /** Attempt to steer the active ACP prompt via `session/steer`. Returns true only when accepted by the running turn. */
+  steer(content: string): Promise<boolean>;
+}
+
 export interface FreeLoopAcpOptions {
   executable: string;
   cwd: string;
@@ -20,6 +25,7 @@ export interface FreeLoopAcpOptions {
   nativeSessionId?: string;
   model?: string;
   onSession: (id: string) => void;
+  onController?: (controller: FreeLoopAcpController) => void;
   onText?: (text: string) => void;
   onTool?: (title: string) => void;
 }
@@ -96,17 +102,27 @@ export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSign
 
   let sequence = 0;
   let sessionId: string | undefined;
+  let steerCapabilityKnown = false;
+  let steerSupported = false;
   let prompting = false;
   let closing = false;
   let failure: Error | undefined;
   let content = '';
   let contentBytes = 0;
   let toolSinceText = false;
+  const bufferedSteers: Array<{ content: string; resolve: (accepted: boolean) => void }> = [];
 
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
 
+  const rejectBufferedSteers = (): void => {
+    while (bufferedSteers.length) {
+      bufferedSteers.shift()!.resolve(false);
+    }
+  };
+
   const fail = (error: Error): void => {
     failure ??= error;
+    rejectBufferedSteers();
     for (const req of pending.values()) {
       clearTimeout(req.timer);
       req.reject(failure);
@@ -119,20 +135,73 @@ export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSign
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   };
 
-  const rpc = (method: string, params: JsonObject, timed = true): Promise<JsonObject> => {
+  const rpc = (method: string, params: JsonObject, timed = true, fatalOnTimeout = true): Promise<JsonObject> => {
     const id = ++sequence;
     return new Promise((resolve, reject) => {
       const timer = timed
-        ? setTimeout(() => fail(new Error(`FreeLoop ACP ${method} timed out`)), CONTROL_RPC_TIMEOUT_MS)
+        ? setTimeout(() => {
+            const timeoutErr = new Error(`FreeLoop ACP ${method} timed out`);
+            if (fatalOnTimeout) {
+              fail(timeoutErr);
+            } else {
+              const req = pending.get(id);
+              if (req) {
+                pending.delete(id);
+                req.reject(timeoutErr);
+              }
+            }
+          }, CONTROL_RPC_TIMEOUT_MS)
         : undefined;
       pending.set(id, { resolve, reject, timer });
       try {
         write({ id, method, params });
       } catch (error) {
-        fail(error instanceof Error ? error : new Error('FreeLoop ACP write failed'));
+        const writeErr = error instanceof Error ? error : new Error('FreeLoop ACP write failed');
+        if (fatalOnTimeout) {
+          fail(writeErr);
+        } else {
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(writeErr);
+        }
       }
     });
   };
+
+  const sendSteerNow = async (text: string): Promise<boolean> => {
+    if (!steerSupported || !prompting || !sessionId || closing || failure || signal.aborted) return false;
+    try {
+      const result = await rpc('session/steer', {
+        sessionId,
+        prompt: [{ type: 'text', text }],
+      }, true, false);
+      return result.steered === true;
+    } catch {
+      return false;
+    }
+  };
+
+  const flushBufferedSteers = (): void => {
+    if (!steerSupported) {
+      rejectBufferedSteers();
+      return;
+    }
+    while (bufferedSteers.length) {
+      const next = bufferedSteers.shift()!;
+      void sendSteerNow(next.content).then(next.resolve, () => next.resolve(false));
+    }
+  };
+
+  opts.onController?.({
+    steer(text: string): Promise<boolean> {
+      if (!text.trim() || closing || failure || signal.aborted) return Promise.resolve(false);
+      if (steerCapabilityKnown && !steerSupported) return Promise.resolve(false);
+      if (prompting) return sendSteerNow(text);
+      return new Promise<boolean>(resolve => {
+        bufferedSteers.push({ content: text, resolve });
+      });
+    },
+  });
 
   const receive = (message: unknown): void => {
     if (!isObject(message) || message.jsonrpc !== '2.0') throw new Error('FreeLoop ACP invalid protocol');
@@ -172,6 +241,8 @@ export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSign
       } else if (update.sessionUpdate === 'tool_call') {
         toolSinceText = true;
         opts.onTool?.(typeof update.title === 'string' && update.title ? update.title : 'bash');
+      } else if (update.sessionUpdate === 'user_message_chunk') {
+        toolSinceText = true;
       }
       return;
     }
@@ -231,6 +302,11 @@ export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSign
     if (opts.nativeSessionId && (!isObject(initialized.agentCapabilities) || initialized.agentCapabilities.loadSession !== true)) {
       throw new Error('FreeLoop ACP exact session restore unsupported');
     }
+    steerCapabilityKnown = true;
+    steerSupported = isObject(initialized.agentCapabilities)
+      && isObject(initialized.agentCapabilities._meta)
+      && initialized.agentCapabilities._meta.steer === true;
+    if (!steerSupported) rejectBufferedSteers();
 
     const control = await rpc(opts.nativeSessionId ? 'session/load' : 'session/new', {
       cwd: opts.cwd,
@@ -244,10 +320,12 @@ export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSign
     opts.onSession(sessionId);
 
     prompting = true;
-    const result = await rpc('session/prompt', {
+    const promptPromise = rpc('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: opts.content }],
     }, false);
+    flushBufferedSteers();
+    const result = await promptPromise;
     if (result.stopReason !== 'end_turn') {
       throw new Error(`FreeLoop ACP turn stopped: ${String(result.stopReason)}`);
     }

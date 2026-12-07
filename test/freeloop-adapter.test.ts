@@ -9,6 +9,7 @@ import { CLI_ID_CHOICES, resolveCliId } from '../src/setup/bot-config-editor.js'
 import { botAcceptsLaunchModel } from '../src/core/launch-model-capability.js';
 import { hasAppRunnerOscControlChannel, hasTurnTerminalCapability } from '../src/services/turn-terminal-capability.js';
 import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
+import { GROUP_CONTEXT_NATIVE_INPUT_PROOF_KINDS } from '../src/services/group-context-delivery-store.js';
 import { backendCliCompatibilityError } from '../src/adapters/backend/capabilities.js';
 
 const tempDirs: string[] = [];
@@ -54,6 +55,9 @@ describe('FreeLoop CLI adapter', () => {
     expect(adapter.resolvedBin).toBe(process.execPath);
     expect(adapter.runnerFramedInput).toBe(true);
     expect(adapter.reliableTurnTerminal).toBe(true);
+    expect(adapter.supportsTypeAhead).toBe(true);
+    expect(GROUP_CONTEXT_NATIVE_INPUT_PROOF_KINDS).toContain('freeloop_acp_prompt');
+    expect(GROUP_CONTEXT_NATIVE_INPUT_PROOF_KINDS).toContain('freeloop_acp_steer');
     expect(adapter.allowExtraArgs).toBe(false);
     expect(adapter.resumeRequiresCliSessionId).toBe(true);
 
