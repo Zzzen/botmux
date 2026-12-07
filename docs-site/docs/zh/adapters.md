@@ -57,6 +57,7 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `nca` | NCA | `nca` | 本地进程 | ✅ |
 | `atomcode` | AtomCode（通过 `atomcode acp` 常驻 runner 接入） | `atomcode` | 本地进程 | ✅ |
 | `codebuddy` | CodeBuddy Code（npm `@tencent-ai/codebuddy-code`） | `codebuddy` | 本地进程 | ✅ |
+| `freeloop` | FreeLoop | `freeloop` | 本地进程（ACP v1） | ✅ |
 | `pi` | Pi | `pi` | 本地进程 | ✅ |
 | `oh-my-pi` | Oh My Pi（Pi 的分支） | `omp` | 本地进程 | ✅ |
 | `aiden` | Aiden（原生 agent） | `aiden` | 本地进程 | |
@@ -309,6 +310,7 @@ Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniM
 | NCA | `nca` | `nca` |
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
+| FreeLoop | `freeloop` | `freeloop` |
 
 **Forge × TraeX**：想经 Forge 启动 TraeX，在 `botmux setup` 或 Dashboard 的 CLI 菜单里选「Forge x TraeX」，或在 `bots.json` 写 `"cliId": "traex", "cliLaunchMode": "forge-traex"`。botmux 会改用 `forge run --agent traex --agent-args ...` 启动，所以 `forge` 要在 PATH 上。这种启动方式只能配 `cliId: "traex"`，而且不能和 `wrapperCli`、`cliRuntime`、`cliPathOverride`、文件沙盒或 `readIsolation` 一起用，否则配置会被拒绝。
 
