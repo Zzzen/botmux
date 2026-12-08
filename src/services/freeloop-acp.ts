@@ -1,5 +1,8 @@
 /** Persistent ACP v1 stdio transport for FreeLoop, preserving exact native session IDs and warm MCP connections across turns. */
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 
@@ -12,9 +15,30 @@ export interface FreeLoopUsage {
   cacheCreateTokens: number;
 }
 
+export interface FreeLoopAcpImageBlock {
+  type: 'image';
+  data: string;
+  mimeType: string;
+  uri?: string;
+}
+
+export type FreeLoopAcpPromptBlock =
+  | { type: 'text'; text: string }
+  | FreeLoopAcpImageBlock;
+
+export interface ExtractedAttachmentImage {
+  path: string;
+  mimeType?: string;
+}
+
+export interface LoadedFreeLoopImagesResult {
+  images: FreeLoopAcpImageBlock[];
+  skipped: Array<{ path: string; reason: string }>;
+}
+
 export interface FreeLoopAcpController {
   /** Attempt to steer the active ACP prompt via `session/steer`. Returns true only when accepted by the running turn. */
-  steer(content: string): Promise<boolean>;
+  steer(content: string, images?: readonly FreeLoopAcpImageBlock[]): Promise<boolean>;
 }
 
 export interface FreeLoopAcpMcpNameValue {
@@ -77,6 +101,7 @@ export interface FreeLoopAcpTurnCallbacks {
 
 export interface FreeLoopAcpOptions extends FreeLoopAcpSessionOptions, FreeLoopAcpTurnCallbacks {
   content: string;
+  images?: readonly FreeLoopAcpImageBlock[];
   onSession: (id: string) => void;
 }
 
@@ -85,7 +110,18 @@ export interface FreeLoopAcpResult {
   usage?: FreeLoopUsage;
 }
 
-const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+export const SUPPORTED_FREELOOP_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+]);
+export const MAX_FREELOOP_ACP_IMAGES_PER_TURN = 8;
+export const MAX_FREELOOP_ACP_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+
+// Accommodate base64 image replay frames during session/load (up to 20 MiB raw ~= 26.7 MiB base64).
+const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const MAX_CONTENT_BYTES = 2 * 1024 * 1024;
 const CONTROL_RPC_TIMEOUT_MS = 30_000;
 const EOF_GRACE_MS = 150;
@@ -97,6 +133,187 @@ function isObject(value: unknown): value is JsonObject {
 
 function nonNegativeInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+function unescapeXmlAttr(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function parseXmlTagAttr(attrs: string, name: string): string | undefined {
+  const re = new RegExp(`(?:^|\\s)${name}="([^"]*)"`);
+  const match = re.exec(attrs);
+  return match ? unescapeXmlAttr(match[1]!) : undefined;
+}
+
+/** Detect PNG/JPEG/GIF/WEBP magic bytes from image file contents. */
+export function sniffFreeLoopImageMimeType(buffer: Buffer): string | undefined {
+  if (buffer.length < 12) return undefined;
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  const sig6 = buffer.subarray(0, 6).toString('ascii');
+  if (sig6 === 'GIF87a' || sig6 === 'GIF89a') {
+    return 'image/gif';
+  }
+  if (
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+/**
+ * Extract local image attachment paths emitted by Botmux `<attachments>...<image path="..." /></attachments>` blocks.
+ * Strips `<user_message>...</user_message>` before scanning so user prose cannot spoof attachment tags.
+ */
+export function extractAttachmentImagePaths(
+  content: string,
+  maxImages = MAX_FREELOOP_ACP_IMAGES_PER_TURN,
+): ExtractedAttachmentImage[] {
+  if (!content.includes('<attachments')) return [];
+  const withoutUserMessage = content.replace(/<user_message\b[^>]*>[\s\S]*<\/user_message>/, '');
+  const seen = new Set<string>();
+  const out: ExtractedAttachmentImage[] = [];
+  const attachRe = /<attachments\b[^>]*>([\s\S]*?)<\/attachments>/g;
+  let blockMatch: RegExpExecArray | null;
+  while ((blockMatch = attachRe.exec(withoutUserMessage)) !== null) {
+    const block = blockMatch[1]!;
+    const imgRe = /<image\b([^>]*?)\/?>/g;
+    let imgMatch: RegExpExecArray | null;
+    while ((imgMatch = imgRe.exec(block)) !== null) {
+      const attrs = imgMatch[1]!;
+      const rawPath = parseXmlTagAttr(attrs, 'path')?.trim();
+      if (!rawPath || seen.has(rawPath)) continue;
+      seen.add(rawPath);
+      const mimeType = parseXmlTagAttr(attrs, 'mime_type')?.trim().toLowerCase() || undefined;
+      out.push({ path: rawPath, ...(mimeType ? { mimeType } : {}) });
+      if (out.length >= maxImages) return out;
+    }
+  }
+  return out;
+}
+
+/**
+ * Read and validate local image files into ACP `image` content blocks.
+ * Enforces absolute paths, regular files, magic-byte verification (PNG/JPEG/GIF/WEBP), and size caps.
+ * Never throws on unreadable/unsupported files; records them in `skipped` so text turns still succeed.
+ */
+export function loadLocalFreeLoopAcpImages(
+  entries: readonly ExtractedAttachmentImage[],
+  opts?: {
+    maxImages?: number;
+    maxImageBytes?: number;
+    maxTotalBytes?: number;
+  },
+): LoadedFreeLoopImagesResult {
+  const maxImages = opts?.maxImages ?? MAX_FREELOOP_ACP_IMAGES_PER_TURN;
+  const maxImageBytes = opts?.maxImageBytes ?? MAX_FREELOOP_ACP_IMAGE_BYTES;
+  const maxTotalBytes = opts?.maxTotalBytes ?? MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES;
+  const images: FreeLoopAcpImageBlock[] = [];
+  const skipped: Array<{ path: string; reason: string }> = [];
+  let totalBytes = 0;
+
+  for (const entry of entries) {
+    if (images.length >= maxImages) {
+      skipped.push({ path: entry.path, reason: 'image_count_limit' });
+      continue;
+    }
+    if (!entry.path || !isAbsolute(entry.path)) {
+      skipped.push({ path: entry.path, reason: 'non_absolute_path' });
+      continue;
+    }
+    let size: number;
+    try {
+      const st = statSync(entry.path);
+      if (!st.isFile()) {
+        skipped.push({ path: entry.path, reason: 'not_a_regular_file' });
+        continue;
+      }
+      size = st.size;
+    } catch {
+      skipped.push({ path: entry.path, reason: 'unreadable_file' });
+      continue;
+    }
+    if (size === 0) {
+      skipped.push({ path: entry.path, reason: 'empty_file' });
+      continue;
+    }
+    if (size > maxImageBytes) {
+      skipped.push({ path: entry.path, reason: 'exceeds_max_image_bytes' });
+      continue;
+    }
+    if (totalBytes + size > maxTotalBytes) {
+      skipped.push({ path: entry.path, reason: 'exceeds_total_image_bytes' });
+      continue;
+    }
+    let buf: Buffer;
+    try {
+      buf = readFileSync(entry.path);
+    } catch {
+      skipped.push({ path: entry.path, reason: 'unreadable_file' });
+      continue;
+    }
+    if (buf.length === 0 || buf.length > maxImageBytes || totalBytes + buf.length > maxTotalBytes) {
+      skipped.push({ path: entry.path, reason: 'exceeds_image_bytes' });
+      continue;
+    }
+    const mimeType = sniffFreeLoopImageMimeType(buf);
+    if (!mimeType || !SUPPORTED_FREELOOP_IMAGE_MIME_TYPES.has(mimeType)) {
+      skipped.push({ path: entry.path, reason: 'unsupported_image_format' });
+      continue;
+    }
+    totalBytes += buf.length;
+    images.push({
+      type: 'image',
+      data: buf.toString('base64'),
+      mimeType,
+      uri: pathToFileURL(entry.path).href,
+    });
+  }
+
+  return { images, skipped };
+}
+
+function buildPromptBlocks(
+  text: string,
+  images: readonly FreeLoopAcpImageBlock[] | undefined,
+  imageSupported: boolean,
+): FreeLoopAcpPromptBlock[] {
+  const deliverable = imageSupported && images && images.length > 0 ? images : undefined;
+  const blocks: FreeLoopAcpPromptBlock[] = [];
+  if (text.length > 0 || !deliverable) {
+    blocks.push({ type: 'text', text });
+  }
+  if (deliverable) {
+    for (const img of deliverable) {
+      blocks.push({
+        type: 'image',
+        data: img.data,
+        mimeType: img.mimeType,
+        ...(img.uri ? { uri: img.uri } : {}),
+      });
+    }
+  }
+  return blocks;
 }
 
 function normalizeNameValuePairs(
@@ -280,7 +497,7 @@ interface ActiveTurnState {
   contentBytes: number;
   toolSinceText: boolean;
   callbacks: FreeLoopAcpTurnCallbacks;
-  bufferedSteers: Array<{ content: string; resolve: (accepted: boolean) => void }>;
+  bufferedSteers: Array<{ content: string; images?: readonly FreeLoopAcpImageBlock[]; resolve: (accepted: boolean) => void }>;
 }
 
 class AcpConnection {
@@ -290,6 +507,7 @@ class AcpConnection {
   private sequence = 0;
   steerCapabilityKnown = false;
   steerSupported = false;
+  imageSupported = false;
   sessionId?: string;
   activeTurn?: ActiveTurnState;
   dead = false;
@@ -374,12 +592,14 @@ class AcpConnection {
     });
   }
 
-  async sendSteer(text: string): Promise<boolean> {
+  async sendSteer(text: string, images?: readonly FreeLoopAcpImageBlock[]): Promise<boolean> {
     if (!this.sessionId || !this.steerSupported || this.closing || this.failure || this.dead) return false;
+    const deliverableImages = this.imageSupported && images && images.length > 0 ? images : undefined;
+    if (!text && !deliverableImages) return false;
     try {
       const result = await this.rpc('session/steer', {
         sessionId: this.sessionId,
-        prompt: [{ type: 'text', text }],
+        prompt: buildPromptBlocks(text, deliverableImages, this.imageSupported),
       });
       return result.steered === true;
     } catch {
@@ -394,7 +614,7 @@ class AcpConnection {
         queued.resolve(false);
         continue;
       }
-      void this.sendSteer(queued.content).then(queued.resolve, () => queued.resolve(false));
+      void this.sendSteer(queued.content, queued.images).then(queued.resolve, () => queued.resolve(false));
     }
   }
 
@@ -566,6 +786,9 @@ export class FreeLoopAcpSession {
       conn.steerSupported = isObject(initialized.agentCapabilities)
         && isObject(initialized.agentCapabilities._meta)
         && initialized.agentCapabilities._meta.steer === true;
+      conn.imageSupported = isObject(initialized.agentCapabilities)
+        && isObject(initialized.agentCapabilities.promptCapabilities)
+        && initialized.agentCapabilities.promptCapabilities.image === true;
       if (!conn.steerSupported) conn.rejectBufferedSteers(turn);
 
       const method = this.nativeSessionId ? 'session/load' : 'session/new';
@@ -592,6 +815,7 @@ export class FreeLoopAcpSession {
     content: string,
     callbacks: FreeLoopAcpTurnCallbacks,
     signal: AbortSignal,
+    images?: readonly FreeLoopAcpImageBlock[],
   ): Promise<FreeLoopAcpResult> {
     if (this.closed) throw new Error('FreeLoop ACP closed');
     signal.throwIfAborted();
@@ -612,19 +836,20 @@ export class FreeLoopAcpSession {
     let teardownPromise: Promise<void> | undefined;
 
     const controller: FreeLoopAcpController = {
-      steer(text: string): Promise<boolean> {
+      steer(text: string, steerImages?: readonly FreeLoopAcpImageBlock[]): Promise<boolean> {
         const trimmed = text.trim();
-        if (!trimmed || turn.finished || signal.aborted) return Promise.resolve(false);
+        const hasImages = !!(steerImages && steerImages.length > 0);
+        if ((!trimmed && !hasImages) || turn.finished || signal.aborted) return Promise.resolve(false);
         const conn = activeConn ?? this.connRef();
         if (conn) {
           if (conn.closing || conn.failure || conn.dead) return Promise.resolve(false);
           if (conn.steerCapabilityKnown && !conn.steerSupported) return Promise.resolve(false);
           if (turn.prompting && conn.sessionId) {
-            return conn.sendSteer(trimmed);
+            return conn.sendSteer(trimmed, steerImages);
           }
         }
         return new Promise<boolean>(resolve => {
-          turn.bufferedSteers.push({ content: trimmed, resolve });
+          turn.bufferedSteers.push({ content: trimmed, ...(hasImages ? { images: steerImages } : {}), resolve });
         });
       },
       connRef: () => this.conn,
@@ -643,7 +868,7 @@ export class FreeLoopAcpSession {
       }
     };
     signal.addEventListener('abort', onAbort, { once: true });
-    callbacks.onController?.({ steer: text => controller.steer(text) });
+    callbacks.onController?.({ steer: (text, steerImages) => controller.steer(text, steerImages) });
 
     try {
       const conn = await this.ensureConnection(turn);
@@ -657,7 +882,7 @@ export class FreeLoopAcpSession {
       turn.prompting = true;
       const promptPromise = conn.rpc('session/prompt', {
         sessionId: sid,
-        prompt: [{ type: 'text', text: content }],
+        prompt: buildPromptBlocks(content, images, conn.imageSupported),
       }, false);
       conn.flushBufferedSteers(turn);
 
@@ -725,6 +950,7 @@ export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSign
         onTool: opts.onTool,
       },
       signal,
+      opts.images,
     );
   } finally {
     await session.close();

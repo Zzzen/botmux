@@ -4,9 +4,17 @@ import { delimiter, dirname, resolve } from 'node:path';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { resolveFrozenAcpGatewayServer } from './core/plugins/mcp/gateway-installer.js';
 import {
+  extractAttachmentImagePaths,
   FreeLoopAcpSession,
+  loadLocalFreeLoopAcpImages,
+  MAX_FREELOOP_ACP_IMAGE_BYTES,
+  MAX_FREELOOP_ACP_IMAGES_PER_TURN,
+  MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES,
   normalizeFreeLoopAcpMcpServers,
+  SUPPORTED_FREELOOP_IMAGE_MIME_TYPES,
+  type ExtractedAttachmentImage,
   type FreeLoopAcpController,
+  type FreeLoopAcpImageBlock,
   type FreeLoopAcpMcpServer,
   type FreeLoopMcpServersInput,
 } from './services/freeloop-acp.js';
@@ -106,8 +114,94 @@ if (gatewayServer && !mcpServers.some(s => s.name === gatewayServer.name)) {
 
 interface QueuedTurn {
   content: string;
+  images?: FreeLoopAcpImageBlock[];
   turnId?: string;
   dispatchAttempt?: number;
+}
+
+function estimateBase64Bytes(base64: string): number {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+}
+
+function resolveTurnImages(content: string, rawFrameImages: unknown): FreeLoopAcpImageBlock[] | undefined {
+  const blocks: FreeLoopAcpImageBlock[] = [];
+  const seenUris = new Set<string>();
+  const localPaths: ExtractedAttachmentImage[] = [];
+  let totalBytes = 0;
+
+  if (rawFrameImages !== undefined) {
+    if (!Array.isArray(rawFrameImages)) throw new Error('invalid images');
+    for (const item of rawFrameImages) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error('invalid image entry');
+      }
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.path === 'string' && entry.path.trim()) {
+        localPaths.push({
+          path: entry.path.trim(),
+          ...(typeof entry.mimeType === 'string' && entry.mimeType.trim()
+            ? { mimeType: entry.mimeType.trim().toLowerCase() }
+            : {}),
+        });
+        continue;
+      }
+      if (typeof entry.mimeType !== 'string' || typeof entry.data !== 'string') {
+        throw new Error('invalid image entry');
+      }
+      const mimeType = entry.mimeType.trim().toLowerCase();
+      const data = entry.data.replace(/\s+/g, '');
+      if (!SUPPORTED_FREELOOP_IMAGE_MIME_TYPES.has(mimeType) || !data) {
+        throw new Error('invalid image entry');
+      }
+      const approxBytes = estimateBase64Bytes(data);
+      if (
+        blocks.length >= MAX_FREELOOP_ACP_IMAGES_PER_TURN
+        || approxBytes === 0
+        || approxBytes > MAX_FREELOOP_ACP_IMAGE_BYTES
+        || totalBytes + approxBytes > MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES
+      ) {
+        output.error(`[FreeLoop] skipped inline image (${mimeType}, ~${approxBytes} bytes): limit exceeded\n`);
+        continue;
+      }
+      const uri = typeof entry.uri === 'string' && entry.uri.trim() ? entry.uri.trim() : undefined;
+      if (uri) {
+        if (seenUris.has(uri)) continue;
+        seenUris.add(uri);
+      }
+      totalBytes += approxBytes;
+      blocks.push({ type: 'image', mimeType, data, ...(uri ? { uri } : {}) });
+    }
+  }
+
+  for (const extracted of extractAttachmentImagePaths(content)) {
+    localPaths.push(extracted);
+  }
+
+  if (localPaths.length > 0 && blocks.length < MAX_FREELOOP_ACP_IMAGES_PER_TURN && totalBytes < MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES) {
+    const dedupedPaths: ExtractedAttachmentImage[] = [];
+    const seenPathStrings = new Set<string>();
+    for (const p of localPaths) {
+      if (seenPathStrings.has(p.path)) continue;
+      seenPathStrings.add(p.path);
+      dedupedPaths.push(p);
+    }
+    const loaded = loadLocalFreeLoopAcpImages(dedupedPaths, {
+      maxImages: MAX_FREELOOP_ACP_IMAGES_PER_TURN - blocks.length,
+      maxImageBytes: MAX_FREELOOP_ACP_IMAGE_BYTES,
+      maxTotalBytes: MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES - totalBytes,
+    });
+    for (const skip of loaded.skipped) {
+      output.error(`[FreeLoop] skipped local image (${skip.reason}): ${skip.path}\n`);
+    }
+    for (const img of loaded.images) {
+      if (img.uri && seenUris.has(img.uri)) continue;
+      if (img.uri) seenUris.add(img.uri);
+      blocks.push(img);
+    }
+  }
+
+  return blocks.length > 0 ? blocks : undefined;
 }
 
 interface SteeredTurnRecord {
@@ -213,6 +307,7 @@ async function drain(): Promise<void> {
             },
           },
           controller.signal,
+          turn.images,
         );
         await currentTurn.steerChain;
         finishDisplay();
@@ -289,8 +384,13 @@ function receive(line: string): void {
       ? frame.replyTurnId : undefined;
     const dispatchAttempt = 'replyDispatchAttempt' in frame && typeof frame.replyDispatchAttempt === 'number'
       ? frame.replyDispatchAttempt : undefined;
+    const images = resolveTurnImages(
+      frame.content,
+      'images' in frame ? (frame as Record<string, unknown>).images : undefined,
+    );
     const incoming: QueuedTurn = {
       content: frame.content,
+      ...(images ? { images } : {}),
       ...(replyTurnId ? { turnId: replyTurnId } : {}),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     };
@@ -299,7 +399,7 @@ function receive(line: string): void {
       target.steerChain = target.steerChain.then(async () => {
         if (closing) return;
         const accepted = active === target && !target.controller.signal.aborted && target.acp
-          ? await target.acp.steer(incoming.content)
+          ? await target.acp.steer(incoming.content, incoming.images)
           : false;
         if (accepted && active === target && !closing) {
           if (incoming.turnId) {
@@ -368,7 +468,7 @@ process.stdin.on('data', (chunk: string) => {
       buffer = buffer.slice(0, -1);
     } else {
       buffer += ch;
-      if (buffer.length > 4 * 1024 * 1024) {
+      if (buffer.length > 8 * 1024 * 1024) {
         output.error('FreeLoop input frame exceeds limit\n');
         close();
         break;
