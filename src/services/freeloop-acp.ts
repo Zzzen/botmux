@@ -1,4 +1,5 @@
-/** ACP v1 stdio transport for one FreeLoop turn, preserving exact native session IDs across turns. */
+/** Persistent ACP v1 stdio transport for FreeLoop, preserving exact native session IDs and warm MCP connections across turns. */
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 
@@ -16,18 +17,67 @@ export interface FreeLoopAcpController {
   steer(content: string): Promise<boolean>;
 }
 
-export interface FreeLoopAcpOptions {
+export interface FreeLoopAcpMcpNameValue {
+  name: string;
+  value: string;
+}
+
+export type FreeLoopAcpMcpServer =
+  | {
+      name: string;
+      command: string;
+      args: string[];
+      env: FreeLoopAcpMcpNameValue[];
+    }
+  | {
+      name: string;
+      type: 'http';
+      url: string;
+      headers: FreeLoopAcpMcpNameValue[];
+    };
+
+export interface FreeLoopMcpServerConfig {
+  name?: string;
+  type?: string;
+  transport?: string;
+  disabled?: boolean;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string> | FreeLoopAcpMcpNameValue[];
+  url?: string;
+  serverUrl?: string;
+  headers?: Record<string, string> | FreeLoopAcpMcpNameValue[];
+}
+
+export type FreeLoopMcpServersInput =
+  | FreeLoopMcpServerConfig[]
+  | Record<string, FreeLoopMcpServerConfig>
+  | { mcpServers?: Record<string, FreeLoopMcpServerConfig>; servers?: Record<string, FreeLoopMcpServerConfig> }
+  | undefined;
+
+export interface FreeLoopAcpSessionOptions {
   executable: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
-  content: string;
   sessionsDir?: string;
   nativeSessionId?: string;
   model?: string;
-  onSession: (id: string) => void;
+  mcpConfig?: string;
+  mcpOAuthTokens?: string;
+  mcpServers?: FreeLoopMcpServersInput;
+  onSession?: (id: string) => void;
+}
+
+export interface FreeLoopAcpTurnCallbacks {
+  onSession?: (id: string) => void;
   onController?: (controller: FreeLoopAcpController) => void;
   onText?: (text: string) => void;
   onTool?: (title: string) => void;
+}
+
+export interface FreeLoopAcpOptions extends FreeLoopAcpSessionOptions, FreeLoopAcpTurnCallbacks {
+  content: string;
+  onSession: (id: string) => void;
 }
 
 export interface FreeLoopAcpResult {
@@ -38,6 +88,8 @@ export interface FreeLoopAcpResult {
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_CONTENT_BYTES = 2 * 1024 * 1024;
 const CONTROL_RPC_TIMEOUT_MS = 30_000;
+const EOF_GRACE_MS = 150;
+const SIGKILL_GRACE_MS = 1_000;
 
 function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -45,6 +97,138 @@ function isObject(value: unknown): value is JsonObject {
 
 function nonNegativeInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+function normalizeNameValuePairs(
+  raw: unknown,
+  field: 'env' | 'headers',
+  serverName: string,
+): FreeLoopAcpMcpNameValue[] {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) {
+    const out: FreeLoopAcpMcpNameValue[] = [];
+    for (const item of raw) {
+      if (!isObject(item) || typeof item.name !== 'string' || !item.name.trim() || typeof item.value !== 'string') {
+        throw new Error(`freeloop_acp_mcp_invalid_${field}: "${serverName}"`);
+      }
+      out.push({ name: item.name.trim(), value: item.value });
+    }
+    return out;
+  }
+  if (isObject(raw)) {
+    const out: FreeLoopAcpMcpNameValue[] = [];
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v !== 'string') {
+        throw new Error(`freeloop_acp_mcp_invalid_${field}: "${serverName}"`);
+      }
+      const key = k.trim();
+      if (key) out.push({ name: key, value: v });
+    }
+    return out;
+  }
+  throw new Error(`freeloop_acp_mcp_invalid_${field}: "${serverName}"`);
+}
+
+/**
+ * Normalize user/host MCP server definitions (ACP array, `{ mcpServers: {...} }`, or `{ name: {...} }`)
+ * into ACP v1 `session/new` / `session/load` `mcpServers` entries supported by FreeLoop (`stdio` and `http`).
+ * Skips `disabled: true` and unsupported legacy `sse` entries; never echoes raw credential values in errors.
+ */
+export function normalizeFreeLoopAcpMcpServers(input: FreeLoopMcpServersInput): FreeLoopAcpMcpServer[] {
+  if (input === undefined || input === null) return [];
+
+  let entries: Array<{ fallbackName?: string; config: unknown }>;
+  if (Array.isArray(input)) {
+    entries = input.map(config => ({ config }));
+  } else if (isObject(input)) {
+    const container = isObject(input.mcpServers)
+      ? input.mcpServers
+      : isObject(input.servers)
+        ? input.servers
+        : input;
+    entries = Object.entries(container).map(([key, config]) => ({ fallbackName: key, config }));
+  } else {
+    throw new Error('freeloop_acp_mcp_invalid_input');
+  }
+
+  const seenNames = new Set<string>();
+  const out: FreeLoopAcpMcpServer[] = [];
+
+  for (let index = 0; index < entries.length; index++) {
+    const { fallbackName, config } = entries[index]!;
+    if (!isObject(config)) {
+      throw new Error(`freeloop_acp_mcp_invalid_server: entry #${index + 1} must be an object`);
+    }
+    if (config.disabled === true) continue;
+
+    const rawName = typeof config.name === 'string' && config.name.trim()
+      ? config.name.trim()
+      : typeof fallbackName === 'string' && fallbackName.trim()
+        ? fallbackName.trim()
+        : '';
+    if (!rawName) {
+      throw new Error(`freeloop_acp_mcp_missing_name: entry #${index + 1} requires a non-empty name`);
+    }
+    if (seenNames.has(rawName)) {
+      throw new Error(`freeloop_acp_mcp_duplicate_name: "${rawName}"`);
+    }
+
+    const rawType = (typeof config.type === 'string'
+      ? config.type
+      : typeof config.transport === 'string'
+        ? config.transport
+        : '').trim().toLowerCase();
+
+    // FreeLoop declares mcpCapabilities: { http: true, sse: false }.
+    if (rawType === 'sse') continue;
+
+    const rawCommand = typeof config.command === 'string' ? config.command.trim() : '';
+    const rawUrl = typeof config.url === 'string' && config.url.trim()
+      ? config.url.trim()
+      : typeof config.serverUrl === 'string' && config.serverUrl.trim()
+        ? config.serverUrl.trim()
+        : '';
+
+    const isHttpType = rawType === 'http'
+      || rawType === 'streamable-http'
+      || rawType === 'streamablehttp'
+      || rawType === 'streamable_http';
+    const isStdioType = rawType === 'stdio';
+
+    if ((rawCommand && rawUrl) || (isStdioType && rawUrl)) {
+      throw new Error(`freeloop_acp_mcp_ambiguous_server: "${rawName}" cannot specify both command and url`);
+    }
+
+    if (isHttpType || (!rawCommand && rawUrl)) {
+      if (!rawUrl) {
+        throw new Error(`freeloop_acp_mcp_missing_url: "${rawName}" requires a non-empty url`);
+      }
+      const headers = normalizeNameValuePairs(config.headers, 'headers', rawName);
+      seenNames.add(rawName);
+      out.push({ name: rawName, type: 'http', url: rawUrl, headers });
+      continue;
+    }
+
+    if (rawType && !isStdioType) {
+      throw new Error(`freeloop_acp_mcp_unsupported_type: "${rawName}" has unsupported type "${rawType}"`);
+    }
+    if (!rawCommand) {
+      throw new Error(`freeloop_acp_mcp_missing_command: "${rawName}" requires a non-empty command or url`);
+    }
+
+    const args: string[] = [];
+    if (config.args !== undefined) {
+      if (!Array.isArray(config.args) || config.args.some(arg => typeof arg !== 'string')) {
+        throw new Error(`freeloop_acp_mcp_invalid_args: "${rawName}" args must be an array of strings`);
+      }
+      args.push(...config.args);
+    }
+    const env = normalizeNameValuePairs(config.env, 'env', rawName);
+    seenNames.add(rawName);
+    out.push({ name: rawName, command: rawCommand, args, env });
+  }
+
+  return out;
 }
 
 export function extractFreeLoopUsage(result: JsonObject): FreeLoopUsage | undefined {
@@ -83,174 +267,178 @@ export function createFreeLoopFrameReader(onLine: (line: string) => void | boole
   };
 }
 
-/** Drive `freeloop acp` over NDJSON stdio for one turn; reap only the owned process group on exit or abort. */
-export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSignal): Promise<FreeLoopAcpResult> {
-  signal.throwIfAborted();
-  const env = { ...opts.env };
-  applySessionOwnerEnv(env, opts.env.BOTMUX_OWNER_OPEN_ID);
+interface PendingRpc {
+  resolve: (value: JsonObject) => void;
+  reject: (error: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
 
-  const acpArgs = ['acp'];
-  if (opts.sessionsDir) acpArgs.push('--sessions-dir', opts.sessionsDir);
-  if (opts.model?.trim()) acpArgs.push('--model', opts.model.trim());
+interface ActiveTurnState {
+  prompting: boolean;
+  finished: boolean;
+  content: string;
+  contentBytes: number;
+  toolSinceText: boolean;
+  callbacks: FreeLoopAcpTurnCallbacks;
+  bufferedSteers: Array<{ content: string; resolve: (accepted: boolean) => void }>;
+}
 
-  const child = spawnOwnedModelProcess(opts.executable, acpArgs, { cwd: opts.cwd, env });
-  const pending = new Map<number, {
-    resolve: (value: JsonObject) => void;
-    reject: (error: Error) => void;
-    timer?: ReturnType<typeof setTimeout>;
-  }>();
+class AcpConnection {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly closed: Promise<void>;
+  private readonly pending = new Map<number, PendingRpc>();
+  private sequence = 0;
+  steerCapabilityKnown = false;
+  steerSupported = false;
+  sessionId?: string;
+  activeTurn?: ActiveTurnState;
+  dead = false;
+  closing = false;
+  failure?: Error;
+  private teardownPromise?: Promise<void>;
 
-  let sequence = 0;
-  let sessionId: string | undefined;
-  let steerCapabilityKnown = false;
-  let steerSupported = false;
-  let prompting = false;
-  let closing = false;
-  let failure: Error | undefined;
-  let content = '';
-  let contentBytes = 0;
-  let toolSinceText = false;
-  const bufferedSteers: Array<{ content: string; resolve: (accepted: boolean) => void }> = [];
+  constructor(
+    child: ChildProcessWithoutNullStreams,
+    private readonly onFatal: (conn: AcpConnection, error: Error) => void,
+  ) {
+    this.child = child;
+    this.closed = new Promise<void>(resolve => child.once('close', () => resolve()));
 
-  const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+    const readFrames = createFreeLoopFrameReader(line => {
+      this.handleMessage(JSON.parse(line));
+      return !this.failure && !this.closing;
+    });
 
-  const rejectBufferedSteers = (): void => {
-    while (bufferedSteers.length) {
-      bufferedSteers.shift()!.resolve(false);
-    }
-  };
-
-  const fail = (error: Error): void => {
-    failure ??= error;
-    rejectBufferedSteers();
-    for (const req of pending.values()) {
-      clearTimeout(req.timer);
-      req.reject(failure);
-    }
-    pending.clear();
-  };
-
-  const write = (message: JsonObject): void => {
-    if (failure || closing || signal.aborted) throw failure ?? new Error('FreeLoop ACP cancelled');
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
-  };
-
-  const rpc = (method: string, params: JsonObject, timed = true, fatalOnTimeout = true): Promise<JsonObject> => {
-    const id = ++sequence;
-    return new Promise((resolve, reject) => {
-      const timer = timed
-        ? setTimeout(() => {
-            const timeoutErr = new Error(`FreeLoop ACP ${method} timed out`);
-            if (fatalOnTimeout) {
-              fail(timeoutErr);
-            } else {
-              const req = pending.get(id);
-              if (req) {
-                pending.delete(id);
-                req.reject(timeoutErr);
-              }
-            }
-          }, CONTROL_RPC_TIMEOUT_MS)
-        : undefined;
-      pending.set(id, { resolve, reject, timer });
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (this.closing || this.failure) return;
       try {
-        write({ id, method, params });
+        readFrames(chunk);
       } catch (error) {
-        const writeErr = error instanceof Error ? error : new Error('FreeLoop ACP write failed');
-        if (fatalOnTimeout) {
-          fail(writeErr);
-        } else {
-          pending.delete(id);
-          clearTimeout(timer);
-          reject(writeErr);
-        }
+        this.fail(error instanceof Error ? error : new Error('FreeLoop ACP invalid JSON'));
       }
     });
-  };
+    child.stderr.resume();
+    child.stdin.on('error', () => this.fail(new Error('FreeLoop ACP input closed')));
+    child.once('error', () => this.fail(new Error('FreeLoop ACP spawn failed')));
+    child.once('close', () => {
+      if (!this.closing) this.fail(new Error('FreeLoop ACP process exited'));
+    });
+  }
 
-  const sendSteerNow = async (text: string): Promise<boolean> => {
-    if (!steerSupported || !prompting || !sessionId || closing || failure || signal.aborted) return false;
+  rejectBufferedSteers(turn?: ActiveTurnState): void {
+    const target = turn ?? this.activeTurn;
+    if (!target) return;
+    while (target.bufferedSteers.length) {
+      target.bufferedSteers.shift()!.resolve(false);
+    }
+  }
+
+  fail(error: Error): void {
+    if (this.dead && this.failure) return;
+    this.dead = true;
+    this.failure ??= error;
+    this.rejectBufferedSteers();
+    for (const req of this.pending.values()) {
+      clearTimeout(req.timer);
+      req.reject(this.failure);
+    }
+    this.pending.clear();
+    this.onFatal(this, this.failure);
+  }
+
+  write(message: JsonObject): void {
+    if (this.failure || this.closing || this.dead) throw this.failure ?? new Error('FreeLoop ACP closed');
+    this.child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  rpc(method: string, params: JsonObject, withTimeout = true): Promise<JsonObject> {
+    if (this.failure || this.closing || this.dead) {
+      return Promise.reject(this.failure ?? new Error('FreeLoop ACP closed'));
+    }
+    const id = ++this.sequence;
+    return new Promise<JsonObject>((resolve, reject) => {
+      const timer = withTimeout
+        ? setTimeout(() => {
+            if (!this.pending.delete(id)) return;
+            reject(new Error(`FreeLoop ACP ${method} timed out`));
+          }, CONTROL_RPC_TIMEOUT_MS)
+        : undefined;
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.write({ jsonrpc: '2.0', id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  async sendSteer(text: string): Promise<boolean> {
+    if (!this.sessionId || !this.steerSupported || this.closing || this.failure || this.dead) return false;
     try {
-      const result = await rpc('session/steer', {
-        sessionId,
+      const result = await this.rpc('session/steer', {
+        sessionId: this.sessionId,
         prompt: [{ type: 'text', text }],
-      }, true, false);
+      });
       return result.steered === true;
     } catch {
       return false;
     }
-  };
+  }
 
-  const flushBufferedSteers = (): void => {
-    if (!steerSupported) {
-      rejectBufferedSteers();
-      return;
+  flushBufferedSteers(turn: ActiveTurnState): void {
+    while (turn.bufferedSteers.length) {
+      const queued = turn.bufferedSteers.shift()!;
+      if (turn.finished || this.closing || this.failure || this.dead) {
+        queued.resolve(false);
+        continue;
+      }
+      void this.sendSteer(queued.content).then(queued.resolve, () => queued.resolve(false));
     }
-    while (bufferedSteers.length) {
-      const next = bufferedSteers.shift()!;
-      void sendSteerNow(next.content).then(next.resolve, () => next.resolve(false));
-    }
-  };
+  }
 
-  opts.onController?.({
-    steer(text: string): Promise<boolean> {
-      if (!text.trim() || closing || failure || signal.aborted) return Promise.resolve(false);
-      if (steerCapabilityKnown && !steerSupported) return Promise.resolve(false);
-      if (prompting) return sendSteerNow(text);
-      return new Promise<boolean>(resolve => {
-        bufferedSteers.push({ content: text, resolve });
-      });
-    },
-  });
+  sendCancelNotification(): void {
+    if (!this.sessionId || this.closing || this.dead) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.sessionId } })}\n`);
+    } catch { /* process group kill follows */ }
+  }
 
-  const receive = (message: unknown): void => {
-    if (!isObject(message) || message.jsonrpc !== '2.0') throw new Error('FreeLoop ACP invalid protocol');
-
+  private handleMessage(message: unknown): void {
+    if (!isObject(message)) throw new Error('FreeLoop ACP invalid JSON-RPC frame');
     if (typeof message.method === 'string') {
-      if (message.id !== undefined) {
-        write({ id: message.id, error: { code: -32601, message: 'Client method unsupported' } });
-        throw new Error(`FreeLoop ACP requested unsupported client method: ${message.method}`);
-      }
-      if (message.method !== 'session/update') return;
-      const params = message.params;
-      if (!isObject(params) || !isObject(params.update)) {
-        if (!prompting) return;
-        throw new Error('FreeLoop ACP update invalid');
-      }
-      if (!sessionId || params.sessionId !== sessionId) {
-        // session/load may replay history before its response settles sessionId.
-        if (!prompting) return;
-        throw new Error('FreeLoop ACP session mismatch');
-      }
-      if (!prompting) return;
-
-      const update = params.update;
+      const turn = this.activeTurn;
+      if (message.method !== 'session/update' || !turn || !turn.prompting || turn.finished || !isObject(message.params)) return;
+      if (this.sessionId && message.params.sessionId !== this.sessionId) return;
+      const update = isObject(message.params.update) ? message.params.update : undefined;
+      if (!update) return;
       if (update.sessionUpdate === 'agent_message_chunk') {
         if (!isObject(update.content) || update.content.type !== 'text' || typeof update.content.text !== 'string') {
           throw new Error('FreeLoop ACP invalid message chunk');
         }
-        if (toolSinceText) {
-          content = '';
-          contentBytes = 0;
+        if (turn.toolSinceText) {
+          turn.content = '';
+          turn.contentBytes = 0;
         }
-        toolSinceText = false;
-        content += update.content.text;
-        contentBytes += Buffer.byteLength(update.content.text, 'utf8');
-        if (contentBytes > MAX_CONTENT_BYTES) throw new Error('FreeLoop ACP response exceeds limit');
-        opts.onText?.(update.content.text);
+        turn.toolSinceText = false;
+        turn.content += update.content.text;
+        turn.contentBytes += Buffer.byteLength(update.content.text, 'utf8');
+        if (turn.contentBytes > MAX_CONTENT_BYTES) throw new Error('FreeLoop ACP response exceeds limit');
+        turn.callbacks.onText?.(update.content.text);
       } else if (update.sessionUpdate === 'tool_call') {
-        toolSinceText = true;
-        opts.onTool?.(typeof update.title === 'string' && update.title ? update.title : 'bash');
+        turn.toolSinceText = true;
+        turn.callbacks.onTool?.(typeof update.title === 'string' && update.title ? update.title : 'bash');
       } else if (update.sessionUpdate === 'user_message_chunk') {
-        toolSinceText = true;
+        turn.toolSinceText = true;
       }
       return;
     }
 
     if (typeof message.id !== 'number') throw new Error('FreeLoop ACP invalid response id');
-    const request = pending.get(message.id);
+    const request = this.pending.get(message.id);
     if (!request) throw new Error('FreeLoop ACP unknown response id');
-    pending.delete(message.id);
+    this.pending.delete(message.id);
     clearTimeout(request.timer);
     if (isObject(message.error)) {
       const detail = typeof message.error.message === 'string' ? message.error.message : String(message.error.code);
@@ -260,94 +448,285 @@ export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSign
     } else {
       request.reject(new Error('FreeLoop ACP invalid response'));
     }
-  };
+  }
 
-  const readFrames = createFreeLoopFrameReader(line => {
-    receive(JSON.parse(line));
-    return !failure && !closing;
-  });
+  teardown(reason: Error, gracefulEof: boolean): Promise<void> {
+    if (this.teardownPromise) return this.teardownPromise;
+    this.closing = true;
+    this.dead = true;
+    this.fail(reason);
 
-  child.stdout.on('data', (chunk: Buffer) => {
-    if (closing || failure) return;
-    try {
-      readFrames(chunk);
-    } catch (error) {
-      fail(error instanceof Error ? error : new Error('FreeLoop ACP invalid JSON'));
-    }
-  });
-  child.stderr.resume();
-  child.stdin.on('error', () => fail(new Error('FreeLoop ACP input closed')));
-  child.once('error', () => fail(new Error('FreeLoop ACP spawn failed')));
-  child.once('close', () => {
-    if (!closing) fail(new Error('FreeLoop ACP process exited'));
-  });
-
-  const abort = (): void => {
-    if (sessionId && prompting && !closing) {
-      try {
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`);
-      } catch { /* process group kill follows */ }
-    }
-    fail(new Error('FreeLoop ACP cancelled'));
-  };
-  signal.addEventListener('abort', abort, { once: true });
-
-  try {
-    const initialized = await rpc('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: 'botmux', version: '1' },
-    });
-    if (initialized.protocolVersion !== 1) throw new Error('FreeLoop ACP protocol version unsupported');
-    if (opts.nativeSessionId && (!isObject(initialized.agentCapabilities) || initialized.agentCapabilities.loadSession !== true)) {
-      throw new Error('FreeLoop ACP exact session restore unsupported');
-    }
-    steerCapabilityKnown = true;
-    steerSupported = isObject(initialized.agentCapabilities)
-      && isObject(initialized.agentCapabilities._meta)
-      && initialized.agentCapabilities._meta.steer === true;
-    if (!steerSupported) rejectBufferedSteers();
-
-    const control = await rpc(opts.nativeSessionId ? 'session/load' : 'session/new', {
-      cwd: opts.cwd,
-      mcpServers: [],
-      ...(opts.nativeSessionId ? { sessionId: opts.nativeSessionId } : {}),
-    });
-    sessionId = opts.nativeSessionId ?? (typeof control.sessionId === 'string' ? control.sessionId : undefined);
-    if (!sessionId || (control.sessionId !== undefined && control.sessionId !== sessionId)) {
-      throw new Error('FreeLoop ACP native session identity invalid');
-    }
-    opts.onSession(sessionId);
-
-    prompting = true;
-    const promptPromise = rpc('session/prompt', {
-      sessionId,
-      prompt: [{ type: 'text', text: opts.content }],
-    }, false);
-    flushBufferedSteers();
-    const result = await promptPromise;
-    if (result.stopReason !== 'end_turn') {
-      throw new Error(`FreeLoop ACP turn stopped: ${String(result.stopReason)}`);
-    }
-    const usage = extractFreeLoopUsage(result);
-    return { content, ...(usage ? { usage } : {}) };
-  } finally {
-    closing = true;
-    signal.removeEventListener('abort', abort);
-    fail(new Error('FreeLoop ACP closed'));
-    child.stdin.end();
     const kill = (sig: NodeJS.Signals): void => {
-      if (child.pid) {
-        try { process.kill(-child.pid, sig); } catch { /* already exited */ }
+      if (this.child.pid) {
+        try { process.kill(-this.child.pid, sig); } catch { /* already exited */ }
       }
     };
-    kill('SIGTERM');
-    const timer = setTimeout(() => kill('SIGKILL'), 1_000);
-    try {
-      await closed;
-    } finally {
-      kill('SIGKILL');
-      clearTimeout(timer);
+
+    this.teardownPromise = (async () => {
+      try {
+        this.child.stdin.end();
+      } catch { /* already closed */ }
+
+      let exited = false;
+      void this.closed.then(() => { exited = true; });
+
+      if (gracefulEof) {
+        const eofTimer = setTimeout(() => {
+          if (!exited) kill('SIGTERM');
+        }, EOF_GRACE_MS);
+        const killTimer = setTimeout(() => {
+          if (!exited) kill('SIGKILL');
+        }, EOF_GRACE_MS + SIGKILL_GRACE_MS);
+        try {
+          await this.closed;
+        } finally {
+          clearTimeout(eofTimer);
+          clearTimeout(killTimer);
+          if (!exited) kill('SIGKILL');
+        }
+      } else {
+        kill('SIGTERM');
+        const killTimer = setTimeout(() => {
+          if (!exited) kill('SIGKILL');
+        }, SIGKILL_GRACE_MS);
+        try {
+          await this.closed;
+        } finally {
+          clearTimeout(killTimer);
+          if (!exited) kill('SIGKILL');
+        }
+      }
+    })();
+
+    return this.teardownPromise;
+  }
+}
+
+/**
+ * Long-lived ACP v1 stdio session that keeps a single `freeloop acp` child process warm across turns,
+ * avoiding per-turn cold spawns, `initialize`/`session/load` history replay, and MCP reconnects.
+ * Automatically respawns and restores exact `nativeSessionId` via `session/load` after crash or abort.
+ */
+export class FreeLoopAcpSession {
+  private readonly opts: FreeLoopAcpSessionOptions;
+  private readonly mcpServers: FreeLoopAcpMcpServer[];
+  private nativeSessionId?: string;
+  private conn?: AcpConnection;
+  private busy = false;
+  private closed = false;
+
+  constructor(opts: FreeLoopAcpSessionOptions) {
+    this.opts = opts;
+    this.nativeSessionId = opts.nativeSessionId?.trim() || undefined;
+    this.mcpServers = normalizeFreeLoopAcpMcpServers(opts.mcpServers);
+  }
+
+  get sessionId(): string | undefined {
+    return this.nativeSessionId;
+  }
+
+  private spawnConnection(): AcpConnection {
+    const env = { ...this.opts.env };
+    applySessionOwnerEnv(env, this.opts.env.BOTMUX_OWNER_OPEN_ID);
+
+    const acpArgs = ['acp'];
+    if (this.opts.sessionsDir) acpArgs.push('--sessions-dir', this.opts.sessionsDir);
+    if (this.opts.model?.trim()) acpArgs.push('--model', this.opts.model.trim());
+    if (this.opts.mcpConfig?.trim()) acpArgs.push('--mcp-config', this.opts.mcpConfig.trim());
+    if (this.opts.mcpOAuthTokens?.trim()) acpArgs.push('--mcp-oauth-tokens', this.opts.mcpOAuthTokens.trim());
+
+    const child = spawnOwnedModelProcess(this.opts.executable, acpArgs, { cwd: this.opts.cwd, env });
+    return new AcpConnection(child, conn => {
+      if (this.conn === conn) this.conn = undefined;
+    });
+  }
+
+  private async ensureConnection(turn: ActiveTurnState): Promise<AcpConnection> {
+    if (this.conn && !this.conn.dead && this.conn.sessionId) {
+      this.conn.activeTurn = turn;
+      if (!this.conn.steerSupported) this.conn.rejectBufferedSteers(turn);
+      return this.conn;
     }
+
+    const conn = this.spawnConnection();
+    this.conn = conn;
+    conn.activeTurn = turn;
+
+    try {
+      const initialized = await conn.rpc('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: 'botmux', version: '1' },
+      });
+      if (initialized.protocolVersion !== 1) throw new Error('FreeLoop ACP protocol version unsupported');
+      if (this.nativeSessionId && (!isObject(initialized.agentCapabilities) || initialized.agentCapabilities.loadSession !== true)) {
+        throw new Error('FreeLoop ACP exact session restore unsupported');
+      }
+      conn.steerCapabilityKnown = true;
+      conn.steerSupported = isObject(initialized.agentCapabilities)
+        && isObject(initialized.agentCapabilities._meta)
+        && initialized.agentCapabilities._meta.steer === true;
+      if (!conn.steerSupported) conn.rejectBufferedSteers(turn);
+
+      const method = this.nativeSessionId ? 'session/load' : 'session/new';
+      const control = await conn.rpc(method, {
+        cwd: this.opts.cwd,
+        mcpServers: this.mcpServers,
+        ...(this.nativeSessionId ? { sessionId: this.nativeSessionId } : {}),
+      });
+      const sessionId = this.nativeSessionId ?? (typeof control.sessionId === 'string' ? control.sessionId : undefined);
+      if (!sessionId || (control.sessionId !== undefined && control.sessionId !== sessionId)) {
+        throw new Error('FreeLoop ACP native session identity invalid');
+      }
+      this.nativeSessionId = sessionId;
+      conn.sessionId = sessionId;
+      return conn;
+    } catch (error) {
+      if (this.conn === conn) this.conn = undefined;
+      await conn.teardown(error instanceof Error ? error : new Error(String(error)), false);
+      throw error;
+    }
+  }
+
+  async prompt(
+    content: string,
+    callbacks: FreeLoopAcpTurnCallbacks,
+    signal: AbortSignal,
+  ): Promise<FreeLoopAcpResult> {
+    if (this.closed) throw new Error('FreeLoop ACP closed');
+    signal.throwIfAborted();
+    if (this.busy) throw new Error('FreeLoop ACP prompt already active');
+    this.busy = true;
+
+    const turn: ActiveTurnState = {
+      prompting: false,
+      finished: false,
+      content: '',
+      contentBytes: 0,
+      toolSinceText: false,
+      callbacks,
+      bufferedSteers: [],
+    };
+
+    let activeConn: AcpConnection | undefined;
+    let teardownPromise: Promise<void> | undefined;
+
+    const controller: FreeLoopAcpController = {
+      steer(text: string): Promise<boolean> {
+        const trimmed = text.trim();
+        if (!trimmed || turn.finished || signal.aborted) return Promise.resolve(false);
+        const conn = activeConn ?? this.connRef();
+        if (conn) {
+          if (conn.closing || conn.failure || conn.dead) return Promise.resolve(false);
+          if (conn.steerCapabilityKnown && !conn.steerSupported) return Promise.resolve(false);
+          if (turn.prompting && conn.sessionId) {
+            return conn.sendSteer(trimmed);
+          }
+        }
+        return new Promise<boolean>(resolve => {
+          turn.bufferedSteers.push({ content: trimmed, resolve });
+        });
+      },
+      connRef: () => this.conn,
+    } as FreeLoopAcpController & { connRef: () => AcpConnection | undefined };
+
+    const onAbort = (): void => {
+      turn.finished = true;
+      const conn = activeConn ?? this.conn;
+      if (conn) {
+        if (turn.prompting) conn.sendCancelNotification();
+        conn.rejectBufferedSteers(turn);
+        if (this.conn === conn) this.conn = undefined;
+        teardownPromise = conn.teardown(new Error('FreeLoop ACP cancelled'), false);
+      } else {
+        while (turn.bufferedSteers.length) turn.bufferedSteers.shift()!.resolve(false);
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    callbacks.onController?.({ steer: text => controller.steer(text) });
+
+    try {
+      const conn = await this.ensureConnection(turn);
+      activeConn = conn;
+      if (signal.aborted) throw new Error('FreeLoop ACP cancelled');
+
+      const sid = conn.sessionId!;
+      this.opts.onSession?.(sid);
+      callbacks.onSession?.(sid);
+
+      turn.prompting = true;
+      const promptPromise = conn.rpc('session/prompt', {
+        sessionId: sid,
+        prompt: [{ type: 'text', text: content }],
+      }, false);
+      conn.flushBufferedSteers(turn);
+
+      const result = await promptPromise;
+      if (result.stopReason !== 'end_turn') {
+        throw new Error(`FreeLoop ACP turn stopped: ${String(result.stopReason)}`);
+      }
+      const usage = extractFreeLoopUsage(result);
+      return { content: turn.content, ...(usage ? { usage } : {}) };
+    } catch (error) {
+      // Tear down the subprocess only on transport/abort/timeout failures; keep healthy ACP connections warm across clean JSON-RPC errors.
+      if (activeConn && (signal.aborted || activeConn.dead || activeConn.failure)) {
+        if (this.conn === activeConn) this.conn = undefined;
+        teardownPromise ??= activeConn.teardown(
+          error instanceof Error ? error : new Error(String(error)),
+          false,
+        );
+      }
+      throw error;
+    } finally {
+      turn.finished = true;
+      turn.prompting = false;
+      signal.removeEventListener('abort', onAbort);
+      while (turn.bufferedSteers.length) turn.bufferedSteers.shift()!.resolve(false);
+      if (activeConn && activeConn.activeTurn === turn) {
+        activeConn.activeTurn = undefined;
+      }
+      if (teardownPromise) {
+        await teardownPromise;
+      }
+      this.busy = false;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const conn = this.conn;
+    this.conn = undefined;
+    if (conn) {
+      await conn.teardown(new Error('FreeLoop ACP closed'), true);
+    }
+  }
+}
+
+/** Drive `freeloop acp` over NDJSON stdio for one turn; reap the owned process group on exit or abort. */
+export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSignal): Promise<FreeLoopAcpResult> {
+  const session = new FreeLoopAcpSession({
+    executable: opts.executable,
+    cwd: opts.cwd,
+    env: opts.env,
+    sessionsDir: opts.sessionsDir,
+    nativeSessionId: opts.nativeSessionId,
+    model: opts.model,
+    mcpConfig: opts.mcpConfig,
+    mcpOAuthTokens: opts.mcpOAuthTokens,
+    mcpServers: opts.mcpServers,
+  });
+  try {
+    return await session.prompt(
+      opts.content,
+      {
+        onSession: opts.onSession,
+        onController: opts.onController,
+        onText: opts.onText,
+        onTool: opts.onTool,
+      },
+      signal,
+    );
+  } finally {
+    await session.close();
   }
 }

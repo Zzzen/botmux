@@ -404,6 +404,21 @@ function atomcodeGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> 
   };
 }
 
+function freeloopGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
+  return {
+    args: entry.args,
+    command: entry.command,
+    disabled: false,
+    env: {
+      // FreeLoop stdio MCP children inherit the owning CLI process env.
+      // Keep forwarded session/socket keys unset here so standalone runs stay clean
+      // while managed Botmux sessions inherit the live gateway env automatically.
+      [MCP_GATEWAY_OWNER_ENV]: '1',
+    },
+    timeoutMs: effectiveMcpGatewayMaxToolTimeoutMs(entry.maxToolTimeoutMs),
+  };
+}
+
 function ensureClaudeEntry(path: string, entry: GatewayEntry): boolean {
   const data = parseJsonConfig(path);
   const servers = data.mcpServers && typeof data.mcpServers === 'object' && !Array.isArray(data.mcpServers)
@@ -476,6 +491,18 @@ function ensureAtomcodeEntry(path: string, entry: GatewayEntry): boolean {
   mkdirSync(dirname(path), { recursive: true });
   // Canonicalize the parent directory for the lock target so daemon ensureCliEnv,
   // host worker pre-spawn, and canonicalized runner processes share one lock.
+  const lockTarget = join(canonicalOrResolved(dirname(path)), basename(path));
+  return withFileLockSync(lockTarget, () => ensureManagedJsonServerEntry(path, desired));
+}
+
+function ensureFreeLoopEntry(path: string, entry: GatewayEntry): boolean {
+  const desired = freeloopGatewayJsonValue(entry);
+  const precheck = readJsonConfigSnapshot(path, true);
+  if (precheck.raw !== undefined) {
+    const servers = managedJsonServers(precheck.data);
+    if (isDeepStrictEqual(servers.botmux, desired)) return false;
+  }
+  mkdirSync(dirname(path), { recursive: true });
   const lockTarget = join(canonicalOrResolved(dirname(path)), basename(path));
   return withFileLockSync(lockTarget, () => ensureManagedJsonServerEntry(path, desired));
 }
@@ -666,6 +693,9 @@ export function ensureGatewayEntry(
       case 'qoder-json':
         changed = ensureQoderEntry(path, entry);
         break;
+      case 'freeloop-json':
+        changed = ensureFreeLoopEntry(path, entry);
+        break;
       default: {
         const _exhaustive: never = spec.format;
         throw new Error(`unsupported_mcp_gateway_format:${String(_exhaustive)}`);
@@ -704,7 +734,8 @@ export function inspectGatewayEntry(
         break;
       }
       case 'antigravity-json':
-      case 'atomcode-json': {
+      case 'atomcode-json':
+      case 'freeloop-json': {
         const snap = readJsonConfigSnapshot(path, true);
         if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
         const servers = managedJsonServers(snap.data);
@@ -976,4 +1007,24 @@ export function ensureQoderGatewayForAcpSession(
 ): GatewayEntryReport | undefined {
   if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
   return ensureQoderGatewayForEnv(adapter, env, entry);
+}
+
+/**
+ * Build the stdio ACP `mcpServers` entry for Botmux's live session MCP Gateway
+ * when the worker froze a gateway host for this session (`BOTMUX_MCP_GATEWAY_REQUIRED=1`).
+ */
+export function resolveFrozenAcpGatewayServer(env: NodeJS.ProcessEnv): {
+  name: string;
+  command: string;
+  args: string[];
+  env: Array<{ name: string; value: string }>;
+} | undefined {
+  if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
+  const entry = frozenAcpGatewayEntry(env);
+  return {
+    name: 'botmux',
+    command: entry.command,
+    args: [...entry.args],
+    env: [{ name: MCP_GATEWAY_OWNER_ENV, value: '1' }],
+  };
 }

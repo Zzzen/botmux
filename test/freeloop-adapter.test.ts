@@ -11,6 +11,7 @@ import { hasAppRunnerOscControlChannel, hasTurnTerminalCapability } from '../src
 import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
 import { GROUP_CONTEXT_NATIVE_INPUT_PROOF_KINDS } from '../src/services/group-context-delivery-store.js';
 import { backendCliCompatibilityError } from '../src/adapters/backend/capabilities.js';
+import { ensureGatewayEntry, inspectGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -162,5 +163,60 @@ describe('FreeLoop CLI adapter', () => {
       { id: 'high', hasCredential: true, priority: 95, models: ['m1', 'm0'], defaultModel: 'm0' },
     ]));
     expect(models).toEqual(['m1', 'm0', 'm2', 'm3', 'unauth-m', 'unauth-d']);
+  });
+
+  it('declares freeloop-json mcpGateway and forwards explicit MCP config/OAuth flags', () => {
+    const home = makeTempDir('botmux-freeloop-mcp-home-');
+    const oauthFile = join(home, 'oauth.json');
+    const customConfig = join(home, 'custom-mcp.json');
+    writeFileSync(oauthFile, '{}');
+    writeFileSync(customConfig, '{"mcpServers":{}}');
+
+    const adapter = createFreeLoopAdapter('/bin/true');
+    const args0 = adapter.buildArgs({
+      sessionId: 'S-mcp-0',
+      resume: false,
+      env: { FREELOOP_HOME: home },
+    });
+    expect(args0).not.toContain('--mcp-config');
+    expect(args0).not.toContain('--mcp-oauth-tokens');
+    expect(adapter.mcpGateway?.format).toBe('freeloop-json');
+    expect(adapter.mcpGateway?.configPath).toBe(join(home, 'mcp.json'));
+
+    // Install Botmux MCP gateway into <FREELOOP_HOME>/mcp.json while preserving user servers
+    writeFileSync(join(home, 'mcp.json'), JSON.stringify({
+      mcpServers: { figma: { serverUrl: 'https://mcp.figma.com/mcp' } },
+    }, null, 2));
+    const report = ensureGatewayEntry(adapter, {
+      command: '/usr/local/bin/botmux',
+      args: ['mcp', 'serve'],
+      maxToolTimeoutMs: 90_000,
+    });
+    expect(report.state).toBe('installed');
+    expect(inspectGatewayEntry(adapter).state).toBe('configured');
+
+    // Second buildArgs picks up custom FREELOOP_HOME/mcp.json automatically
+    const args1 = adapter.buildArgs({
+      sessionId: 'S-mcp-1',
+      resume: false,
+      env: { FREELOOP_HOME: home },
+    });
+    expect(args1).toContain('--mcp-config');
+    expect(args1).toContain(join(home, 'mcp.json'));
+
+    // Explicit FREELOOP_MCP_CONFIG + FREELOOP_MCP_OAUTH_TOKENS override defaults
+    const args2 = adapter.buildArgs({
+      sessionId: 'S-mcp-2',
+      resume: false,
+      env: {
+        FREELOOP_HOME: home,
+        FREELOOP_MCP_CONFIG: customConfig,
+        FREELOOP_MCP_OAUTH_TOKENS: oauthFile,
+      },
+    });
+    expect(args2).toContain('--mcp-config');
+    expect(args2).toContain(customConfig);
+    expect(args2).toContain('--mcp-oauth-tokens');
+    expect(args2).toContain(oauthFile);
   });
 });

@@ -1,21 +1,42 @@
 #!/usr/bin/env node
-/** Long-lived Botmux framed stdin/OSC bridge around FreeLoop's generic ACP v1 server (`freeloop acp`). */
+/** Long-lived Botmux framed stdin/OSC bridge around a persistent FreeLoop ACP v1 server (`freeloop acp`). */
 import { delimiter, dirname, resolve } from 'node:path';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
-import { runFreeLoopAcp, type FreeLoopAcpController } from './services/freeloop-acp.js';
+import { resolveFrozenAcpGatewayServer } from './core/plugins/mcp/gateway-installer.js';
+import {
+  FreeLoopAcpSession,
+  normalizeFreeLoopAcpMcpServers,
+  type FreeLoopAcpController,
+  type FreeLoopAcpMcpServer,
+  type FreeLoopMcpServersInput,
+} from './services/freeloop-acp.js';
 
 const FRAME_PREFIX = '::botmux-freeloop:';
+const MAX_MCP_SERVERS_JSON_BYTES = 512 * 1024;
+const ALLOWED_FLAGS = new Set([
+  '--freeloop-bin',
+  '--node-bin',
+  '--sessions-dir',
+  '--cwd',
+  '--native-session-id',
+  '--model',
+  '--turn-timeout-ms',
+  '--mcp-config',
+  '--mcp-oauth-tokens',
+  '--mcp-servers-json',
+]);
+
 const output = new RunnerControlWriter();
 const values = new Map<string, string>();
 const offset = process.argv[2] === '__freeloop-runner' ? 3 : 2;
 for (let i = offset; i < process.argv.length; i += 2) {
   const key = process.argv[i];
   const value = process.argv[i + 1];
-  if (!['--freeloop-bin', '--node-bin', '--sessions-dir', '--cwd', '--native-session-id', '--model', '--turn-timeout-ms'].includes(key ?? '') || !value) {
+  if (!key || !ALLOWED_FLAGS.has(key) || !value) {
     output.error('Invalid FreeLoop runner arguments\n');
     process.exit(2);
   }
-  values.set(key!, value);
+  values.set(key, value);
 }
 
 const rawTimeout = values.get('--turn-timeout-ms');
@@ -35,14 +56,53 @@ if (!executable) {
   process.exit(2);
 }
 
+const rawMcpServersJson = values.get('--mcp-servers-json') ?? process.env.BOTMUX_FREELOOP_MCP_SERVERS_JSON;
+// Scrub immediately so no helper or child process in this runner can inherit dynamic MCP secrets.
+delete process.env.BOTMUX_FREELOOP_MCP_SERVERS_JSON;
+
+let mcpServers: FreeLoopAcpMcpServer[] = [];
+if (rawMcpServersJson !== undefined && rawMcpServersJson.trim() !== '') {
+  if (Buffer.byteLength(rawMcpServersJson, 'utf8') > MAX_MCP_SERVERS_JSON_BYTES) {
+    output.error('FreeLoop runner: --mcp-servers-json exceeds limit\n');
+    process.exit(2);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawMcpServersJson);
+  } catch {
+    // Do not echo SyntaxError.message: V8/Bun include raw JSON snippets that may contain headers/tokens.
+    output.error('FreeLoop runner: invalid --mcp-servers-json (invalid JSON)\n');
+    process.exit(2);
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    output.error('FreeLoop runner: invalid --mcp-servers-json (expected JSON object or array)\n');
+    process.exit(2);
+  }
+  try {
+    mcpServers = normalizeFreeLoopAcpMcpServers(parsed as FreeLoopMcpServersInput);
+  } catch (err) {
+    output.error(`FreeLoop runner: invalid --mcp-servers-json (${err instanceof Error ? err.message : String(err)})\n`);
+    process.exit(2);
+  }
+}
+
 const cwd = resolve(values.get('--cwd') ?? process.cwd());
 const sessionsDir = values.get('--sessions-dir');
+const mcpConfig = values.get('--mcp-config')?.trim() || undefined;
+const mcpOAuthTokens = values.get('--mcp-oauth-tokens')?.trim() || undefined;
 const nativeEnv: NodeJS.ProcessEnv = {
   ...process.env,
   ...(values.has('--node-bin')
     ? { PATH: [dirname(values.get('--node-bin')!), process.env.PATH ?? ''].filter(Boolean).join(delimiter) }
     : {}),
 };
+delete nativeEnv.BOTMUX_FREELOOP_MCP_SERVERS_JSON;
+
+// Auto-inject Botmux's frozen session MCP gateway into ACP `mcpServers` when enabled for this session.
+const gatewayServer = resolveFrozenAcpGatewayServer(nativeEnv);
+if (gatewayServer && !mcpServers.some(s => s.name === gatewayServer.name)) {
+  mcpServers = [...mcpServers, gatewayServer];
+}
 
 interface QueuedTurn {
   content: string;
@@ -69,6 +129,18 @@ let processing = false;
 let closing = false;
 let buffer = '';
 const queue: QueuedTurn[] = [];
+
+const session = new FreeLoopAcpSession({
+  executable,
+  cwd,
+  env: nativeEnv,
+  sessionsDir,
+  nativeSessionId,
+  model: values.get('--model'),
+  mcpConfig,
+  mcpOAuthTokens,
+  mcpServers,
+});
 
 let displayLineStart = true;
 
@@ -112,54 +184,49 @@ async function drain(): Promise<void> {
         : undefined;
       output.line('[FreeLoop] running…');
       try {
-        const result = await runFreeLoopAcp({
-          executable: executable!,
-          cwd,
-          env: nativeEnv,
-          content: turn.content,
-          sessionsDir,
-          nativeSessionId,
-          model: values.get('--model'),
-          onController(acp) {
-            currentTurn.acp = acp;
+        const result = await session.prompt(
+          turn.content,
+          {
+            onController(acp) {
+              currentTurn.acp = acp;
+            },
+            onSession(id) {
+              if (nativeSessionId !== id) {
+                nativeSessionId = id;
+                output.marker('thread', { threadId: id });
+              }
+              if (turn.turnId) {
+                output.marker('turn_started', {
+                  turnId: turn.turnId,
+                  ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+                  nativeSessionId: id,
+                });
+              }
+            },
+            onTool(title) {
+              finishDisplay();
+              displayChunk(`[tool] ${title}`);
+              finishDisplay();
+            },
+            onText(text) {
+              displayChunk(text);
+            },
           },
-          onSession(id) {
-            if (nativeSessionId !== id) {
-              nativeSessionId = id;
-              output.marker('thread', { threadId: id });
-            }
-            if (turn.turnId) {
-              output.marker('turn_started', {
-                turnId: turn.turnId,
-                ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
-                nativeSessionId: id,
-              });
-            }
-          },
-          onText: displayChunk,
-          onTool(title) {
-            finishDisplay();
-            displayChunk(`[tool] ${title}`);
-            finishDisplay();
-          },
-        }, controller.signal);
+          controller.signal,
+        );
         await currentTurn.steerChain;
-        if (active === currentTurn) active = undefined;
         finishDisplay();
-        if (!closing) {
-          output.marker('final', {
-            content: result.content,
-            ...(result.usage ? { usage: result.usage } : {}),
-            ...(turn.turnId ? { turnId: turn.turnId } : {}),
-            ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
-            ...(currentTurn.steeredTurns.length > 0 ? { steeredTurns: currentTurn.steeredTurns } : {}),
-            startedAtMs,
-            completedAtMs: Date.now(),
-          });
-        }
+        output.marker('final', {
+          content: result.content,
+          ...(turn.turnId ? { turnId: turn.turnId } : {}),
+          ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+          ...(currentTurn.steeredTurns.length > 0 ? { steeredTurns: currentTurn.steeredTurns } : {}),
+          ...(result.usage ? { usage: result.usage } : {}),
+          startedAtMs,
+          completedAtMs: Date.now(),
+        });
       } catch (error) {
-        await currentTurn.steerChain;
-        if (active === currentTurn) active = undefined;
+        await currentTurn.steerChain.catch(() => {});
         if (!closing) {
           const errorCode = controller.signal.reason === 'turn_budget_exhausted'
             ? 'turn_budget_exhausted'
@@ -193,8 +260,12 @@ async function drain(): Promise<void> {
     }
   } finally {
     processing = false;
-    if (closing) process.exit(0);
-    else if (queue.length) void drain();
+    if (closing) {
+      await session.close().catch(() => {});
+      process.exit(0);
+    } else if (queue.length) {
+      void drain();
+    }
   }
 }
 
@@ -266,10 +337,13 @@ function receive(line: string): void {
 }
 
 function close(): void {
+  if (closing) return;
   closing = true;
   queue.length = 0;
   active?.controller.abort();
-  if (!processing) process.exit(0);
+  if (!processing) {
+    void session.close().catch(() => {}).finally(() => process.exit(0));
+  }
 }
 
 process.on('SIGTERM', close);

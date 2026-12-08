@@ -73,9 +73,9 @@ export function parseFreeLoopProvidersModels(stdout: string): string[] {
 }
 
 /**
- * Built-in FreeLoop adapter driven over FreeLoop's generic ACP v1 stdio server (`freeloop acp`).
+ * Built-in FreeLoop adapter driven over a persistent FreeLoop ACP v1 stdio server (`freeloop acp`).
  * Keeps FreeLoop completely host-agnostic while giving botmux deterministic turn termination,
- * exact session resume (`session/load`), and 4-bucket token usage reporting.
+ * exact session resume (`session/load`), persistent MCP connections, and 4-bucket token usage reporting.
  */
 export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride ?? 'freeloop';
@@ -86,6 +86,12 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
 
   return {
     id: 'freeloop',
+    mcpGateway: {
+      get configPath(): string {
+        return join(dataDir, 'mcp.json');
+      },
+      format: 'freeloop-json',
+    },
     resolvedBin: process.execPath,
     get authPaths() {
       return [dataDir];
@@ -131,6 +137,19 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
       }
       if (turnTimeoutMs && turnTimeoutMs > 0) {
         args.push('--turn-timeout-ms', String(turnTimeoutMs));
+      }
+      const explicitMcpConfig = nativeEnv.FREELOOP_MCP_CONFIG?.trim();
+      const defaultMcpConfig = join(dataDir, 'mcp.json');
+      if (explicitMcpConfig) {
+        args.push('--mcp-config', resolve(explicitMcpConfig));
+      } else if (dataDir !== join(homedir(), '.freeloop') && existsSync(defaultMcpConfig)) {
+        // Only pin --mcp-config when FREELOOP_HOME diverges from ~/.freeloop,
+        // preserving FreeLoop's default user + project (.freeloop/mcp.json) merge otherwise.
+        args.push('--mcp-config', defaultMcpConfig);
+      }
+      const explicitMcpOAuth = nativeEnv.FREELOOP_MCP_OAUTH_TOKENS?.trim();
+      if (explicitMcpOAuth) {
+        args.push('--mcp-oauth-tokens', resolve(explicitMcpOAuth));
       }
       return args;
     },
