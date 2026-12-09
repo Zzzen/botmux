@@ -57,6 +57,8 @@ const PASSTHROUGH_CONFIGS: Array<{ name: string; cliId?: string; passthrough: Re
   // PR #4358 起 /effort 对 qodercli 登记为 existingOnly daemon 命令；该轴先暴露
   // 冻结 oracle 的 forward/unknown 行为，再由下方 INTENTIONAL 精确登记新决策。
   { name: 'qodercli 无 raw 面', cliId: 'qodercli', passthrough: new Set(), coldStart: new Set() },
+  // FreeLoop 会话内 /effort 登记为 existingOnly daemon 命令（ACP 热切 low|medium|high）。
+  { name: 'freeloop 无 raw 面', cliId: 'freeloop', passthrough: new Set(), coldStart: new Set() },
 ];
 const SENDERS: Array<{ name: string; senderIsBot: boolean; acceptSlashFromBots: boolean }> = [
   { name: '真人', senderIsBot: false, acceptSlashFromBots: true },
@@ -216,6 +218,10 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
   // PR #4358：Qoder 会话内 /effort 同样改为 existingOnly daemon 命令，经 ACP
   // 热切/延迟确认；规则只在该 CLI 且新决策精确匹配时吸收 oracle 的 unknown 差异。
   (input, legacy, next) => input.cliId === 'qodercli'
+    && next.kind === 'daemon' && next.cmd === '/effort'
+    && next.sessionPolicy === 'existing_only',
+  // FreeLoop 会话内 /effort 登记为 existingOnly daemon 命令，经 ACP session/set_config_option 热切。
+  (input, legacy, next) => input.cliId === 'freeloop'
     && next.kind === 'daemon' && next.cmd === '/effort'
     && next.sessionPolicy === 'existing_only',
 ];

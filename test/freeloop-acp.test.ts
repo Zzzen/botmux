@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1101,8 +1102,7 @@ describe('FreeLoop ACP transport', () => {
     `);
 
     const runnerScript = join(process.cwd(), 'src/freeloop-runner.ts');
-    const child = spawn(process.execPath, [
-      '--import', 'tsx', runnerScript,
+    const child = spawnTsScript(runnerScript, [
       '--freeloop-bin', serverBin,
       '--cwd', dir,
       '--model', 'm-init',
@@ -1168,5 +1168,125 @@ describe('FreeLoop ACP transport', () => {
     expect(records.some(r => r.kind === 'reasoning_observed' && r.payload.nativeSessionId === 'fl-runner-cfg' && r.payload.reasoningEffort === 'medium')).toBe(true);
     const finals = records.filter(r => r.kind === 'final');
     expect(finals.map(f => f.payload.content)).toEqual(['turn1:m-init:low', 'turn2:m-next:medium']);
+  });
+
+  it('gates busy effort on legacy capability, preserves effort during init, serializes prompt behind warm config, rolls back via negotiated setter, and keeps cold updates pending', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-astra-'));
+    tempDirs.push(dir);
+
+    // 1. Cold idle returns future_only and does NOT emit synthetic onRuntimeState before spawn
+    const coldObserved: unknown[] = [];
+    const coldSession = new FreeLoopAcpSession({
+      executable: '/bin/true',
+      cwd: dir,
+      env: process.env,
+      nativeSessionId: 'fl-cold-1',
+      onRuntimeState: s => coldObserved.push(s),
+    });
+    expect(await coldSession.updateRuntimeConfig({ model: 'm-cold', effort: 'high' })).toEqual({
+      status: 'future_only',
+      reason: 'cli_next_turn',
+    });
+    expect(coldObserved).toEqual([]);
+    await coldSession.close();
+
+    // 2. Legacy server without setConfigOption refuses busy effort instead of promising future_only
+    const legacyBin = makeFakeFreeLoopBin(`
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { steer: true } } } });
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-legacy-1' } });
+        } else if (msg.method === 'session/prompt') {
+          setTimeout(() => {
+            send({ method: 'session/update', params: { sessionId: 'fl-legacy-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+            send({ id: msg.id, result: { stopReason: 'end_turn' } });
+          }, 120);
+        }
+      });
+    `);
+    const legacySession = new FreeLoopAcpSession({ executable: legacyBin, cwd: dir, env: process.env });
+    try {
+      let legacyReady!: () => void;
+      const legacyReadyPromise = new Promise<void>(r => { legacyReady = r; });
+      const p1 = legacySession.prompt('t1', { onSession: () => legacyReady() }, new AbortController().signal);
+      await legacyReadyPromise;
+      expect(await legacySession.updateRuntimeConfig({ effort: 'high' })).toEqual({ status: 'unavailable' });
+      await p1;
+    } finally {
+      await legacySession.close();
+    }
+
+    // 3. Effort arriving during initialize handshake is preserved + prompt serializes behind in-flight warm config + configOption-only rollback works
+    const cfgOnlyBin = makeFakeFreeLoopBin(`
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      let model = process.argv.includes('--model') ? process.argv[process.argv.indexOf('--model') + 1] : 'auto';
+      let effort = process.argv.includes('--reasoning-effort') ? process.argv[process.argv.indexOf('--reasoning-effort') + 1] : 'default';
+      const opts = () => [
+        { id: 'model', type: 'select', currentValue: model, options: [] },
+        { id: 'reasoning_effort', type: 'select', currentValue: effort, options: [] },
+      ];
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          setTimeout(() => {
+            send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { setConfigOption: true } } } });
+          }, 80);
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-cfg-only', configOptions: opts() } });
+        } else if (msg.method === 'session/set_model') {
+          send({ id: msg.id, error: { code: -32601, message: 'Method not found' } });
+        } else if (msg.method === 'session/set_config_option') {
+          const apply = () => {
+            if (msg.params.configId === 'model') {
+              model = String(msg.params.value);
+              send({ id: msg.id, result: { configOptions: opts() } });
+            } else if (msg.params.configId === 'reasoning_effort') {
+              if (msg.params.value === 'high' && model === 'reject-high') {
+                send({ id: msg.id, error: { code: -32602, message: 'Rejected' } });
+                return;
+              }
+              effort = String(msg.params.value);
+              send({ id: msg.id, result: { configOptions: opts() } });
+            }
+          };
+          if (msg.params.configId === 'model' && msg.params.value === 'slow-model') setTimeout(apply, 60);
+          else apply();
+        } else if (msg.method === 'session/prompt') {
+          send({ method: 'session/update', params: { sessionId: 'fl-cfg-only', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: model + '|' + effort } } } });
+          send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+    `);
+    const cfgSession = new FreeLoopAcpSession({ executable: cfgOnlyBin, cwd: dir, env: process.env, model: 'm-init' });
+    try {
+      // Effort arriving while initialize is still awaiting must NOT be cleared
+      const t1p = cfgSession.prompt('t1', {}, new AbortController().signal);
+      await new Promise(r => setTimeout(r, 20));
+      expect(await cfgSession.updateRuntimeConfig({ effort: 'medium' })).toEqual({ status: 'future_only', reason: 'cli_next_turn' });
+      const t1 = await t1p;
+      expect(t1.content).toBe('m-init|medium');
+
+      // Prompt arriving while warm model+effort update is awaiting model RPC waits for BOTH to finish
+      const updateP = cfgSession.updateRuntimeConfig({ model: 'slow-model', effort: 'high' });
+      await new Promise(r => setTimeout(r, 15));
+      const t2p = cfgSession.prompt('t2', {}, new AbortController().signal);
+      expect(await updateP).toEqual({ status: 'applied' });
+      expect((await t2p).content).toBe('slow-model|high');
+
+      // Rollback on effort rejection uses set_config_option (since setModel is unsupported) and restores slow-model!
+      const bad = await cfgSession.updateRuntimeConfig({ model: 'reject-high', effort: 'high' });
+      expect(bad).toEqual({ status: 'invalid', choices: ['low', 'medium', 'high'] });
+      const t3 = await cfgSession.prompt('t3', {}, new AbortController().signal);
+      expect(t3.content).toBe('slow-model|high');
+    } finally {
+      await cfgSession.close();
+    }
   });
 });

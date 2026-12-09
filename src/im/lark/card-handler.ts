@@ -6403,8 +6403,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : ''}${suffix}` } };
         }
         if (live.status === 'invalid') {
-          if (ds.session.modelPin === writtenPin) {
-            try { writeSessionModelPin(ds, beforePin); } catch { /* best-effort rollback */ }
+          const pinReplacedConcurrently = ds.session.modelPin !== writtenPin;
+          let rollbackFailed = false;
+          if (!pinReplacedConcurrently) {
+            try {
+              writeSessionModelPin(ds, beforePin);
+            } catch (rollbackError) {
+              rollbackFailed = true;
+              logger.warn(`[${tag(ds)}] FreeLoop 卡片切模型非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+            }
+          }
+          if (rollbackFailed) {
+            return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，实时切换未生效，且原设置回滚失败，请重新选择受支持的模型。' } };
+          }
+          if (pinReplacedConcurrently) {
+            return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，本次未生效；已保留并发更新后的最新模型设置。' } };
           }
           return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，已恢复原设置。' } };
         }
