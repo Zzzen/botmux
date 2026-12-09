@@ -13069,6 +13069,26 @@ function failPendingAtomcodeControlRequests(status: 'unavailable' | 'error' = 'u
   }
 }
 
+const freeloopControlRequests = new Map<string, {
+  kind: 'effort' | 'config';
+  model?: string;
+  effort?: string;
+  clearEffort?: boolean;
+  timer: NodeJS.Timeout;
+}>();
+
+function failPendingFreeLoopControlRequests(status: 'unavailable' | 'error' = 'unavailable'): void {
+  for (const [requestId, request] of freeloopControlRequests) {
+    clearTimeout(request.timer);
+    freeloopControlRequests.delete(requestId);
+    send({
+      type: request.kind === 'effort' ? 'freeloop_effort_result' : 'freeloop_config_result',
+      requestId,
+      status,
+    });
+  }
+}
+
 const pendingQoderEffort = new Map<string, string>();
 const pendingQoderConfig = new Set<string>();
 /** future_only requests remain here until drain emits deferredFinal. */
@@ -13202,6 +13222,7 @@ function stopCodexAppControlChannel(
   for (const request of codexAppInterruptRequests.values()) clearTimeout(request.timer);
   codexAppInterruptRequests.clear();
   failPendingAtomcodeControlRequests('unavailable');
+  failPendingFreeLoopControlRequests('unavailable');
   codexAppRunnerProcessIdentity = undefined;
   clearCodexAppEngineIdentity();
   // Attribution belongs to exactly one worker/control generation.  A fresh or
@@ -32165,7 +32186,7 @@ async function handleTrustedCodexAppMarker(
   payload: Record<string, unknown>,
   control?: { generation: string; seq: number; socket?: Socket; channelId?: number; epoch?: string },
 ): Promise<boolean> {
-  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
+  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop')
     && cliAdapter?.runnerFramedInput
     ? lastInitConfig.cliId
     : undefined;
@@ -32179,7 +32200,7 @@ async function handleTrustedCodexAppMarker(
         reasoningEffort, source: 'acp-config' });
       return true;
     }
-    if ((acpRuntimeCliId === 'atomcode' && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
+    if (((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'freeloop') && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
       || (reasoningEffort !== null && !isNativeReasoningEffort(reasoningEffort))) return false;
     publishNativeReasoningObservation({ cliId: acpRuntimeCliId, nativeSessionId: payload.nativeSessionId,
       reasoningEffort, source: 'acp-config' });
@@ -32233,7 +32254,7 @@ async function handleTrustedCodexAppMarker(
       || (payload.reasoningEffort !== undefined && (
         typeof payload.reasoningEffort !== 'string'
         || payload.reasoningEffort.length > 32
-        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffortForCli(acpRuntimeCliId, payload.reasoningEffort))
+        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli' || acpRuntimeCliId === 'freeloop') && !isNativeReasoningEffortForCli(acpRuntimeCliId, payload.reasoningEffort))
       ))) return false;
     publishActiveRuntime({
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
@@ -32268,6 +32289,39 @@ async function handleTrustedCodexAppMarker(
     };
     if (expectedKind === 'effort') send({ type: 'atomcode_effort_result', ...resultFields });
     else send({ type: 'atomcode_config_result', ...resultFields });
+    return true;
+  }
+  if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'freeloop') {
+    if (typeof payload.requestId !== 'string') return false;
+    const expectedKind = kind === 'effort_result' ? 'effort' : 'config';
+    const pending = freeloopControlRequests.get(payload.requestId);
+    if (!pending || pending.kind !== expectedKind) return false;
+    if (!['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
+      || (payload.reason !== undefined
+        && (payload.status !== 'future_only' || payload.reason !== 'cli_next_turn'))
+      || (payload.choices !== undefined && (!Array.isArray(payload.choices)
+        || payload.choices.length > 256
+        || !payload.choices.every(choice => typeof choice === 'string')))) return false;
+    clearTimeout(pending.timer);
+    freeloopControlRequests.delete(payload.requestId);
+    if (payload.status === 'applied' || payload.status === 'future_only') {
+      if (pending.model) {
+        lastInitConfig.model = pending.model.toLowerCase() === 'auto' ? undefined : pending.model;
+      }
+      if (pending.effort && isCodexReasoningEffort(pending.effort)) {
+        lastInitConfig.reasoningEffort = pending.effort;
+      } else if (pending.clearEffort) {
+        lastInitConfig.reasoningEffort = undefined;
+      }
+    }
+    const resultFields = {
+      requestId: payload.requestId,
+      status: payload.status as import('./types.js').CodexAppEffortResult['status'],
+      ...(payload.choices ? { choices: payload.choices as string[] } : {}),
+      ...(payload.reason ? { reason: payload.reason as import('./types.js').CodexAppEffortResult['reason'] } : {}),
+    };
+    if (expectedKind === 'effort') send({ type: 'freeloop_effort_result', ...resultFields });
+    else send({ type: 'freeloop_config_result', ...resultFields });
     return true;
   }
   if (kind === 'effort_rejected' && acpRuntimeCliId === 'qodercli') {
@@ -52102,6 +52156,7 @@ async function restartCliProcess(
   activeRestartEpisode = restartEpisode;
   cliSpawnGeneration += 1;
   failPendingAtomcodeControlRequests('unavailable');
+  failPendingFreeLoopControlRequests('unavailable');
   // Authorization is always generation-scoped: an unrelated later restart drops it.
   authorizedQueuedActivationReplays.clear();
   if (opts.allowUnconfirmedActivationReplay) authorizeUnconfirmedQueuedActivationReplay();
@@ -59251,6 +59306,57 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'freeloop_effort':
+    case 'freeloop_config': {
+      const kind = msg.type === 'freeloop_effort' ? 'effort' : 'config';
+      const resultType = kind === 'effort' ? 'freeloop_effort_result' : 'freeloop_config_result';
+      const model = msg.type === 'freeloop_config' && typeof msg.model === 'string' && msg.model.trim()
+        ? msg.model.trim()
+        : undefined;
+      const effort = typeof msg.effort === 'string' && msg.effort.trim()
+        ? msg.effort.trim()
+        : undefined;
+      const clearEffort = msg.type === 'freeloop_config' && msg.clearEffort === true && !effort;
+      if (lastInitConfig?.cliId !== 'freeloop' || !backend
+        || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress
+        || lastInitConfig.adoptMode || freeloopControlRequests.size >= 32
+        || freeloopControlRequests.has(msg.requestId)
+        || (kind === 'effort' && !effort)
+        || (kind === 'config' && !model && !effort && !clearEffort)) {
+        send({ type: resultType, requestId: msg.requestId, status: 'unavailable' });
+        break;
+      }
+      const payload = kind === 'effort'
+        ? { type: 'effort', requestId: msg.requestId, effort }
+        : {
+            type: 'config',
+            requestId: msg.requestId,
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+            ...(clearEffort ? { clearEffort: true } : {}),
+          };
+      const frame = Buffer.from(JSON.stringify(payload)).toString('base64');
+      const timer = setTimeout(() => {
+        if (freeloopControlRequests.delete(msg.requestId)) {
+          send({ type: resultType, requestId: msg.requestId, status: 'error' });
+        }
+      }, 15_000);
+      timer.unref?.();
+      freeloopControlRequests.set(msg.requestId, { kind, model, effort, clearEffort, timer });
+      try {
+        if (backend.write(`::botmux-freeloop:${frame}\n`) === false) {
+          clearTimeout(timer);
+          freeloopControlRequests.delete(msg.requestId);
+          send({ type: resultType, requestId: msg.requestId, status: 'error' });
+        }
+      } catch {
+        clearTimeout(timer);
+        freeloopControlRequests.delete(msg.requestId);
+        send({ type: resultType, requestId: msg.requestId, status: 'error' });
+      }
+      break;
+    }
+
     case 'qoder_control_cancel': {
       // Cancel the runner operation itself, then invalidate local ids so no
       // late result can rewrite launch state. Failure to write still expires them.
@@ -60920,6 +61026,8 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
         if (msg.type === 'interrupt_turn') send({ type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn' });
         if (msg.type === 'atomcode_effort') send({ type: 'atomcode_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'atomcode_config') send({ type: 'atomcode_config_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'freeloop_effort') send({ type: 'freeloop_effort_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'freeloop_config') send({ type: 'freeloop_config_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'codex_app_interrupt' || msg.type === 'codex_app_guide_queue') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         if (msg.type === 'qoder_effort') send({ type: 'qoder_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'qoder_config') send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'unavailable' });

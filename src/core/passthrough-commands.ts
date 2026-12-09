@@ -163,6 +163,16 @@ export function cliSupportsCompactAction(
   return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
+/** Session model picker and reply-card model switching can also use FreeLoop's
+ *  framed ACP control channel (`session/set_model`), without enabling arbitrary
+ *  raw TUI passthrough commands. */
+export function cliSupportsSessionModelAction(
+  cliId: string | undefined,
+  opts?: { dshRuntime?: 'official' | 'tui' },
+): boolean {
+  return cliId === 'freeloop' || !cliHasNoRawPassthroughSurface(cliId, opts);
+}
+
 /**
  * Normalize a single custom passthrough command: lowercase, must match the
  * slash-command shape, and must not shadow a daemon command (passthrough is

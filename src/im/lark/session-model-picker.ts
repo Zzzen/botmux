@@ -12,7 +12,7 @@ import { modelCatalogProbeContext, type ModelCatalogProbeContext } from '../../d
 import { freshClaudeStrictModels, authorizeClaudeModelWrite } from '../../services/claude-replace-policy.js';
 import { isTtadkWrapper, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
 import { t, type Locale } from '../../i18n/index.js';
-import { cliHasNoRawPassthroughSurface } from '../../core/passthrough-commands.js';
+import { cliSupportsSessionModelAction } from '../../core/passthrough-commands.js';
 import { canOperate } from './event-dispatcher.js';
 import { deliverEphemeralOrReply, isSessionTransferring, sessionReasoningControl, sessionUsesClaudeCode, supportsClaudeSessionSettings, topicReasoningControl } from '../../core/worker-pool.js';
 import { readTraexModelLoads } from '../../services/traex-model-load.js';
@@ -662,7 +662,7 @@ export async function showSessionModelPicker(
     notice = t('card.session_settings.unsupported', undefined, loc);
   } else if ((!ds.worker || ds.worker.killed) && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume)) {
     notice = t('daemon.cmd_needs_active_cli', { cmd: '/models' }, loc);
-  } else if (cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
+  } else if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
     notice = t('card.reply_actions.model_unsupported', undefined, loc);
   }
   if (notice) { await reply(rootId, notice); return; }

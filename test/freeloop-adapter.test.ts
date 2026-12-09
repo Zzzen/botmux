@@ -12,6 +12,8 @@ import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
 import { GROUP_CONTEXT_NATIVE_INPUT_PROOF_KINDS } from '../src/services/group-context-delivery-store.js';
 import { backendCliCompatibilityError } from '../src/adapters/backend/capabilities.js';
 import { ensureGatewayEntry, inspectGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
+import { isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../src/services/codex-reasoning-effort.js';
+import { cliSupportsSessionModelAction } from '../src/core/passthrough-commands.js';
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -34,6 +36,9 @@ describe('FreeLoop CLI adapter', () => {
     expect(resolveCliId('40')).toBe('freeloop');
     expect(resolveCliId('freeloop')).toBe('freeloop');
     expect(botAcceptsLaunchModel({ cliId: 'freeloop' })).toBe(true);
+    expect(isConfigurableReasoningCliId('freeloop')).toBe(true);
+    expect(reasoningEffortsForCliModel('freeloop', undefined)).toEqual(['low', 'medium', 'high']);
+    expect(cliSupportsSessionModelAction('freeloop')).toBe(true);
     expect(hasAppRunnerOscControlChannel('freeloop')).toBe(true);
     expect(hasTurnTerminalCapability({ cliId: 'freeloop' })).toBe(true);
     expect(backendCliCompatibilityError('zmx', 'freeloop')).toMatch(/zmx/i);
@@ -218,5 +223,26 @@ describe('FreeLoop CLI adapter', () => {
     expect(args2).toContain(customConfig);
     expect(args2).toContain('--mcp-oauth-tokens');
     expect(args2).toContain(oauthFile);
+  });
+
+  it('forwards valid --reasoning-effort (low|medium|high) and omits unsupported levels', () => {
+    const home = makeTempDir('botmux-freeloop-effort-home-');
+    const adapter = createFreeLoopAdapter('/bin/true');
+    const highArgs = adapter.buildArgs({
+      sessionId: 'S-eff-1',
+      resume: false,
+      reasoningEffort: 'high',
+      env: { FREELOOP_HOME: home },
+    });
+    expect(highArgs).toContain('--reasoning-effort');
+    expect(highArgs[highArgs.indexOf('--reasoning-effort') + 1]).toBe('high');
+
+    const unsupportedArgs = adapter.buildArgs({
+      sessionId: 'S-eff-2',
+      resume: false,
+      reasoningEffort: 'ultra',
+      env: { FREELOOP_HOME: home },
+    });
+    expect(unsupportedArgs).not.toContain('--reasoning-effort');
   });
 });

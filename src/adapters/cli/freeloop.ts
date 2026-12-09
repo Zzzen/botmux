@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
+import { FREELOOP_REASONING_EFFORTS, type CodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { resolveCommandReal } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
@@ -104,7 +105,7 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
       const pkgRoot = freeloopPackageRoot(nativeBin());
       return pkgRoot ? [pkgRoot] : [];
     },
-    buildArgs({ resume, resumeSessionId, workingDir, model, turnTimeoutMs, forkSession, env }) {
+    buildArgs({ resume, resumeSessionId, workingDir, model, reasoningEffort, turnTimeoutMs, forkSession, env }) {
       if (resume && forkSession) {
         throw new Error('FreeLoop ACP adapter does not support session forks; create a new topic instead.');
       }
@@ -134,6 +135,10 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
       const selectedModel = model?.trim();
       if (selectedModel && selectedModel.toLowerCase() !== 'auto') {
         args.push('--model', selectedModel);
+      }
+      const selectedEffort = reasoningEffort?.trim().toLowerCase();
+      if (selectedEffort && FREELOOP_REASONING_EFFORTS.includes(selectedEffort as CodexReasoningEffort)) {
+        args.push('--reasoning-effort', selectedEffort);
       }
       if (turnTimeoutMs && turnTimeoutMs > 0) {
         args.push('--turn-timeout-ms', String(turnTimeoutMs));

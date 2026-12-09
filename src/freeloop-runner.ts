@@ -16,8 +16,10 @@ import {
   type FreeLoopAcpController,
   type FreeLoopAcpImageBlock,
   type FreeLoopAcpMcpServer,
+  type FreeLoopAcpRuntimeState,
   type FreeLoopMcpServersInput,
 } from './services/freeloop-acp.js';
+import { FREELOOP_REASONING_EFFORTS, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
 
 const FRAME_PREFIX = '::botmux-freeloop:';
 const MAX_MCP_SERVERS_JSON_BYTES = 512 * 1024;
@@ -28,6 +30,7 @@ const ALLOWED_FLAGS = new Set([
   '--cwd',
   '--native-session-id',
   '--model',
+  '--reasoning-effort',
   '--turn-timeout-ms',
   '--mcp-config',
   '--mcp-oauth-tokens',
@@ -56,6 +59,16 @@ if (rawTimeout !== undefined) {
     process.exit(2);
   }
   timeoutMs = parsed;
+}
+
+const rawReasoningEffort = values.get('--reasoning-effort')?.trim().toLowerCase();
+let reasoningEffort: CodexReasoningEffort | undefined;
+if (rawReasoningEffort !== undefined) {
+  if (!FREELOOP_REASONING_EFFORTS.includes(rawReasoningEffort as CodexReasoningEffort)) {
+    output.error('FreeLoop runner: invalid --reasoning-effort\n');
+    process.exit(2);
+  }
+  reasoningEffort = rawReasoningEffort as CodexReasoningEffort;
 }
 
 const executable = values.get('--freeloop-bin');
@@ -221,8 +234,52 @@ let nativeSessionId = values.get('--native-session-id');
 let active: ActiveTurnState | undefined;
 let processing = false;
 let closing = false;
+let inFlightConfigUpdates = 0;
+let lastRuntimeKey = '';
+let lastObservedEffortKey = '';
 let buffer = '';
 const queue: QueuedTurn[] = [];
+
+function emitControlMarkerIfWritable(kind: 'effort_result' | 'config_result', payload: Record<string, unknown>): void {
+  if (process.stdout.destroyed || process.stdout.writableEnded) return;
+  output.marker(kind, payload);
+}
+
+function finalizeShutdown(): void {
+  void session.close().catch(() => {}).finally(() => process.exit(0));
+}
+
+function publishRuntimeState(state: FreeLoopAcpRuntimeState): void {
+  if (closing) return;
+  const sid = state.nativeSessionId ?? nativeSessionId;
+  if (!sid) return;
+  if (sid !== nativeSessionId) {
+    nativeSessionId = sid;
+    output.marker('thread', { threadId: sid });
+  }
+  if (state.model || (typeof state.reasoningEffort === 'string' && state.reasoningEffort)) {
+    const runtimePayload: Record<string, unknown> = {
+      threadId: sid,
+      ...(state.model ? { model: state.model } : {}),
+      ...(typeof state.reasoningEffort === 'string' ? { reasoningEffort: state.reasoningEffort } : {}),
+    };
+    const key = JSON.stringify(runtimePayload);
+    if (key !== lastRuntimeKey) {
+      lastRuntimeKey = key;
+      output.marker('runtime', runtimePayload);
+    }
+  }
+  if (state.reasoningEffort !== undefined) {
+    const obsKey = `${sid}:${state.reasoningEffort ?? 'null'}`;
+    if (obsKey !== lastObservedEffortKey) {
+      lastObservedEffortKey = obsKey;
+      output.marker('reasoning_observed', {
+        nativeSessionId: sid,
+        reasoningEffort: state.reasoningEffort,
+      });
+    }
+  }
+}
 
 const session = new FreeLoopAcpSession({
   executable,
@@ -231,9 +288,17 @@ const session = new FreeLoopAcpSession({
   sessionsDir,
   nativeSessionId,
   model: values.get('--model'),
+  reasoningEffort,
   mcpConfig,
   mcpOAuthTokens,
   mcpServers,
+  onSession: id => {
+    if (id !== nativeSessionId) {
+      nativeSessionId = id;
+      output.marker('thread', { threadId: id });
+    }
+  },
+  onRuntimeState: publishRuntimeState,
 });
 
 let displayLineStart = true;
@@ -356,8 +421,7 @@ async function drain(): Promise<void> {
   } finally {
     processing = false;
     if (closing) {
-      await session.close().catch(() => {});
-      process.exit(0);
+      if (inFlightConfigUpdates === 0) finalizeShutdown();
     } else if (queue.length) {
       void drain();
     }
@@ -365,17 +429,76 @@ async function drain(): Promise<void> {
 }
 
 function receive(line: string): void {
-  if (!line.trim() || closing) return;
+  if (!line.trim()) return;
   if (!line.startsWith(FRAME_PREFIX)) {
-    output.line('[FreeLoop] ignoring non-frame input');
+    if (!closing) output.line('[FreeLoop] ignoring non-frame input');
     return;
   }
   try {
     const encoded = line.slice(FRAME_PREFIX.length);
     if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) throw new Error('invalid base64');
     const frame: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
-    if (!frame || typeof frame !== 'object'
-      || !('type' in frame) || frame.type !== 'message'
+    if (!frame || typeof frame !== 'object' || !('type' in frame)) {
+      throw new Error('invalid frame');
+    }
+    const obj = frame as Record<string, unknown>;
+    if (obj.type === 'effort' && typeof obj.requestId === 'string' && typeof obj.effort === 'string') {
+      const requestId = obj.requestId;
+      if (closing) {
+        emitControlMarkerIfWritable('effort_result', { requestId, status: 'unavailable' });
+        return;
+      }
+      inFlightConfigUpdates += 1;
+      void session.updateRuntimeConfig({ effort: obj.effort }).then(
+        result => {
+          emitControlMarkerIfWritable('effort_result', closing
+            ? { requestId, status: 'unavailable' }
+            : { requestId, ...result });
+        },
+        () => {
+          emitControlMarkerIfWritable('effort_result', { requestId, status: closing ? 'unavailable' : 'error' });
+        },
+      ).finally(() => {
+        inFlightConfigUpdates -= 1;
+        if (closing && !processing && inFlightConfigUpdates === 0) finalizeShutdown();
+      });
+      return;
+    }
+    if (obj.type === 'config' && typeof obj.requestId === 'string') {
+      const requestId = obj.requestId;
+      const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined;
+      const effort = typeof obj.effort === 'string' && obj.effort.trim() ? obj.effort.trim() : undefined;
+      const clearEffort = obj.clearEffort === true;
+      if (!model && !effort && !clearEffort) {
+        if (!closing) emitControlMarkerIfWritable('config_result', { requestId, status: 'invalid' });
+        return;
+      }
+      if (closing) {
+        emitControlMarkerIfWritable('config_result', { requestId, status: 'unavailable' });
+        return;
+      }
+      inFlightConfigUpdates += 1;
+      void session.updateRuntimeConfig({
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(clearEffort ? { clearEffort: true } : {}),
+      }).then(
+        result => {
+          emitControlMarkerIfWritable('config_result', closing
+            ? { requestId, status: 'unavailable' }
+            : { requestId, ...result });
+        },
+        () => {
+          emitControlMarkerIfWritable('config_result', { requestId, status: closing ? 'unavailable' : 'error' });
+        },
+      ).finally(() => {
+        inFlightConfigUpdates -= 1;
+        if (closing && !processing && inFlightConfigUpdates === 0) finalizeShutdown();
+      });
+      return;
+    }
+    if (closing) return;
+    if (frame.type !== 'message'
       || !('content' in frame) || typeof frame.content !== 'string'
       || queue.length >= 16) {
       throw new Error('invalid frame');
@@ -441,8 +564,8 @@ function close(): void {
   closing = true;
   queue.length = 0;
   active?.controller.abort();
-  if (!processing) {
-    void session.close().catch(() => {}).finally(() => process.exit(0));
+  if (!processing && inFlightConfigUpdates === 0) {
+    finalizeShutdown();
   }
 }
 

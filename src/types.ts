@@ -2721,6 +2721,8 @@ type DaemonToWorkerBase =
   | { type: 'codex_app_effort'; requestId: string; effort: string }
   | { type: 'atomcode_effort'; requestId: string; effort: string }
   | { type: 'atomcode_config'; requestId: string; model?: string; effort?: string }
+  | { type: 'freeloop_effort'; requestId: string; effort: string }
+  | { type: 'freeloop_config'; requestId: string; model?: string; effort?: string; clearEffort?: boolean }
   | { type: 'qoder_effort'; requestId: string; effort: string; awaitApply?: boolean }
   | { type: 'qoder_control_cancel'; requestId: string }
   | { type: 'qoder_config'; requestId: string; model?: string; effort?: string; effortOptional?: boolean }
@@ -3120,6 +3122,8 @@ export type WorkerToDaemonBase =
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'atomcode_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'freeloop_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'freeloop_config_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_config_result'; requestId: string } & QoderConfigResult)
   | { type: 'codex_app_interrupt_target'; target?: { guide?: { count: number; tailId: string }; generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }

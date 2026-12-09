@@ -5,6 +5,7 @@ import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
+import { FREELOOP_REASONING_EFFORTS, type CodexReasoningEffort } from './codex-reasoning-effort.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -79,6 +80,18 @@ export type FreeLoopMcpServersInput =
   | { mcpServers?: Record<string, FreeLoopMcpServerConfig>; servers?: Record<string, FreeLoopMcpServerConfig> }
   | undefined;
 
+export interface FreeLoopAcpRuntimeState {
+  nativeSessionId?: string;
+  model?: string;
+  reasoningEffort?: CodexReasoningEffort | null;
+}
+
+export interface FreeLoopLiveConfigResult {
+  status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
+  choices?: string[];
+  reason?: 'cli_next_turn';
+}
+
 export interface FreeLoopAcpSessionOptions {
   executable: string;
   cwd: string;
@@ -86,10 +99,12 @@ export interface FreeLoopAcpSessionOptions {
   sessionsDir?: string;
   nativeSessionId?: string;
   model?: string;
+  reasoningEffort?: string;
   mcpConfig?: string;
   mcpOAuthTokens?: string;
   mcpServers?: FreeLoopMcpServersInput;
   onSession?: (id: string) => void;
+  onRuntimeState?: (state: FreeLoopAcpRuntimeState) => void;
 }
 
 export interface FreeLoopAcpTurnCallbacks {
@@ -500,6 +515,76 @@ interface ActiveTurnState {
   bufferedSteers: Array<{ content: string; images?: readonly FreeLoopAcpImageBlock[]; resolve: (accepted: boolean) => void }>;
 }
 
+class FreeLoopRpcError extends Error {
+  readonly rpcCode?: number;
+  constructor(message: string, rpcCode?: number) {
+    super(message);
+    this.rpcCode = rpcCode;
+  }
+}
+
+function isFreeLoopEffort(value: unknown): value is CodexReasoningEffort {
+  return typeof value === 'string' && FREELOOP_REASONING_EFFORTS.includes(value as CodexReasoningEffort);
+}
+
+function extractFreeLoopRuntimeState(
+  payload: JsonObject,
+  sessionId?: string,
+): FreeLoopAcpRuntimeState | undefined {
+  let model: string | undefined;
+  let reasoningEffort: CodexReasoningEffort | null | undefined;
+  let observed = false;
+
+  const meta = isObject(payload._meta) ? payload._meta : undefined;
+  const resolvedModel = typeof meta?.resolvedModel === 'string' && meta.resolvedModel.trim()
+    ? meta.resolvedModel.trim()
+    : undefined;
+
+  if (Array.isArray(payload.configOptions)) {
+    for (const raw of payload.configOptions) {
+      if (!isObject(raw) || typeof raw.id !== 'string') continue;
+      if (raw.id === 'model' && typeof raw.currentValue === 'string') {
+        const val = raw.currentValue.trim();
+        if (val && val.toLowerCase() !== 'auto') {
+          model = val;
+          observed = true;
+        } else if (resolvedModel) {
+          model = resolvedModel;
+          observed = true;
+        }
+      } else if ((raw.id === 'reasoning_effort' || raw.id === 'thought_level') && typeof raw.currentValue === 'string') {
+        const val = raw.currentValue.trim().toLowerCase();
+        if (isFreeLoopEffort(val)) {
+          reasoningEffort = val;
+          observed = true;
+        } else if (val === '' || val === 'default') {
+          reasoningEffort = null;
+          observed = true;
+        }
+      }
+    }
+  }
+
+  if (!model && isObject(payload.models) && typeof payload.models.currentModelId === 'string') {
+    const val = payload.models.currentModelId.trim();
+    if (val && val.toLowerCase() !== 'auto') {
+      model = val;
+      observed = true;
+    }
+  }
+  if (!model && resolvedModel) {
+    model = resolvedModel;
+    observed = true;
+  }
+
+  if (!observed) return undefined;
+  return {
+    ...(sessionId ? { nativeSessionId: sessionId } : {}),
+    ...(model ? { model } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  };
+}
+
 class AcpConnection {
   readonly child: ChildProcessWithoutNullStreams;
   readonly closed: Promise<void>;
@@ -508,6 +593,8 @@ class AcpConnection {
   steerCapabilityKnown = false;
   steerSupported = false;
   imageSupported = false;
+  setModelSupported = false;
+  setConfigOptionSupported = false;
   sessionId?: string;
   activeTurn?: ActiveTurnState;
   dead = false;
@@ -518,6 +605,7 @@ class AcpConnection {
   constructor(
     child: ChildProcessWithoutNullStreams,
     private readonly onFatal: (conn: AcpConnection, error: Error) => void,
+    private readonly onConfigUpdate?: (payload: JsonObject, sessionId?: string) => void,
   ) {
     this.child = child;
     this.closed = new Promise<void>(resolve => child.once('close', () => resolve()));
@@ -628,11 +716,17 @@ class AcpConnection {
   private handleMessage(message: unknown): void {
     if (!isObject(message)) throw new Error('FreeLoop ACP invalid JSON-RPC frame');
     if (typeof message.method === 'string') {
-      const turn = this.activeTurn;
-      if (message.method !== 'session/update' || !turn || !turn.prompting || turn.finished || !isObject(message.params)) return;
+      if (message.method !== 'session/update' || !isObject(message.params)) return;
       if (this.sessionId && message.params.sessionId !== this.sessionId) return;
       const update = isObject(message.params.update) ? message.params.update : undefined;
       if (!update) return;
+      if (update.sessionUpdate === 'config_option_update') {
+        const sid = typeof message.params.sessionId === 'string' ? message.params.sessionId : this.sessionId;
+        this.onConfigUpdate?.(update, sid);
+        return;
+      }
+      const turn = this.activeTurn;
+      if (!turn || !turn.prompting || turn.finished) return;
       if (update.sessionUpdate === 'agent_message_chunk') {
         if (!isObject(update.content) || update.content.type !== 'text' || typeof update.content.text !== 'string') {
           throw new Error('FreeLoop ACP invalid message chunk');
@@ -662,7 +756,8 @@ class AcpConnection {
     clearTimeout(request.timer);
     if (isObject(message.error)) {
       const detail = typeof message.error.message === 'string' ? message.error.message : String(message.error.code);
-      request.reject(new Error(`FreeLoop ACP: ${detail}`));
+      const code = typeof message.error.code === 'number' ? message.error.code : undefined;
+      request.reject(new FreeLoopRpcError(`FreeLoop ACP: ${detail}`, code));
     } else if (isObject(message.result)) {
       request.resolve(message.result);
     } else {
@@ -731,6 +826,10 @@ export class FreeLoopAcpSession {
   private readonly opts: FreeLoopAcpSessionOptions;
   private readonly mcpServers: FreeLoopAcpMcpServer[];
   private nativeSessionId?: string;
+  private desiredModel?: string;
+  private desiredEffort?: CodexReasoningEffort;
+  private pendingConfig?: { model?: string; effort?: CodexReasoningEffort; clearEffort?: boolean };
+  private configUpdateChain: Promise<void> = Promise.resolve();
   private conn?: AcpConnection;
   private busy = false;
   private closed = false;
@@ -738,7 +837,16 @@ export class FreeLoopAcpSession {
   constructor(opts: FreeLoopAcpSessionOptions) {
     this.opts = opts;
     this.nativeSessionId = opts.nativeSessionId?.trim() || undefined;
+    const rawModel = opts.model?.trim();
+    this.desiredModel = rawModel && rawModel.toLowerCase() !== 'auto' ? rawModel : undefined;
+    const rawEffort = opts.reasoningEffort?.trim().toLowerCase();
+    this.desiredEffort = isFreeLoopEffort(rawEffort) ? rawEffort : undefined;
     this.mcpServers = normalizeFreeLoopAcpMcpServers(opts.mcpServers);
+  }
+
+  private emitRuntimeFromPayload(payload: JsonObject, sessionId?: string): void {
+    const state = extractFreeLoopRuntimeState(payload, sessionId ?? this.nativeSessionId);
+    if (state) this.opts.onRuntimeState?.(state);
   }
 
   get sessionId(): string | undefined {
@@ -751,14 +859,23 @@ export class FreeLoopAcpSession {
 
     const acpArgs = ['acp'];
     if (this.opts.sessionsDir) acpArgs.push('--sessions-dir', this.opts.sessionsDir);
-    if (this.opts.model?.trim()) acpArgs.push('--model', this.opts.model.trim());
+    if (this.desiredModel && this.desiredModel.toLowerCase() !== 'auto') {
+      acpArgs.push('--model', this.desiredModel);
+    }
+    if (this.desiredEffort) {
+      acpArgs.push('--reasoning-effort', this.desiredEffort);
+    }
     if (this.opts.mcpConfig?.trim()) acpArgs.push('--mcp-config', this.opts.mcpConfig.trim());
     if (this.opts.mcpOAuthTokens?.trim()) acpArgs.push('--mcp-oauth-tokens', this.opts.mcpOAuthTokens.trim());
 
     const child = spawnOwnedModelProcess(this.opts.executable, acpArgs, { cwd: this.opts.cwd, env });
-    return new AcpConnection(child, conn => {
-      if (this.conn === conn) this.conn = undefined;
-    });
+    return new AcpConnection(
+      child,
+      conn => {
+        if (this.conn === conn) this.conn = undefined;
+      },
+      (payload, sid) => this.emitRuntimeFromPayload(payload, sid),
+    );
   }
 
   private async ensureConnection(turn: ActiveTurnState): Promise<AcpConnection> {
@@ -789,6 +906,12 @@ export class FreeLoopAcpSession {
       conn.imageSupported = isObject(initialized.agentCapabilities)
         && isObject(initialized.agentCapabilities.promptCapabilities)
         && initialized.agentCapabilities.promptCapabilities.image === true;
+      conn.setModelSupported = isObject(initialized.agentCapabilities)
+        && isObject(initialized.agentCapabilities._meta)
+        && initialized.agentCapabilities._meta.setModel === true;
+      conn.setConfigOptionSupported = isObject(initialized.agentCapabilities)
+        && isObject(initialized.agentCapabilities._meta)
+        && initialized.agentCapabilities._meta.setConfigOption === true;
       if (!conn.steerSupported) conn.rejectBufferedSteers(turn);
 
       const method = this.nativeSessionId ? 'session/load' : 'session/new';
@@ -803,6 +926,10 @@ export class FreeLoopAcpSession {
       }
       this.nativeSessionId = sessionId;
       conn.sessionId = sessionId;
+      // Newly spawned subprocess already carries latest desiredModel/desiredEffort in argv.
+      this.pendingConfig = undefined;
+      this.opts.onSession?.(sessionId);
+      this.emitRuntimeFromPayload(control, sessionId);
       return conn;
     } catch (error) {
       if (this.conn === conn) this.conn = undefined;
@@ -879,6 +1006,8 @@ export class FreeLoopAcpSession {
       this.opts.onSession?.(sid);
       callbacks.onSession?.(sid);
 
+      await this.flushPendingConfig(conn);
+
       turn.prompting = true;
       const promptPromise = conn.rpc('session/prompt', {
         sessionId: sid,
@@ -917,6 +1046,151 @@ export class FreeLoopAcpSession {
     }
   }
 
+  private async flushPendingConfig(conn: AcpConnection): Promise<void> {
+    const pending = this.pendingConfig;
+    if (!pending || !conn.sessionId || conn.dead || conn.closing || conn.failure) return;
+    this.pendingConfig = undefined;
+    try {
+      if (pending.model) {
+        const res = await conn.rpc('session/set_model', { sessionId: conn.sessionId, modelId: pending.model });
+        this.emitRuntimeFromPayload(res, conn.sessionId);
+      }
+      if (pending.effort || pending.clearEffort) {
+        const res = await conn.rpc('session/set_config_option', {
+          sessionId: conn.sessionId,
+          configId: 'reasoning_effort',
+          value: pending.clearEffort ? 'default' : pending.effort!,
+        });
+        this.emitRuntimeFromPayload(res, conn.sessionId);
+      }
+    } catch {
+      // Best-effort flush before turn; retain desired values for any future respawn.
+    }
+  }
+
+  /** Hot-switch model and/or reasoning effort without restarting the ACP subprocess.
+   *  - Warm idle connection: applies immediately via ACP `session/set_model` / `session/set_config_option`.
+   *  - Busy turn: rejects model switches (`unavailable`), queues validated effort-only updates for next turn.
+   *  - Cold idle (before Turn 1 or after teardown): stores desired flags for next spawn. */
+  async updateRuntimeConfig(
+    patch: { model?: string; effort?: string; clearEffort?: boolean },
+  ): Promise<FreeLoopLiveConfigResult> {
+    let result: FreeLoopLiveConfigResult = { status: 'error' };
+    const run = async () => {
+      result = await this.performRuntimeConfigUpdate(patch);
+    };
+    const next = this.configUpdateChain.then(run, run);
+    this.configUpdateChain = next.catch(() => {});
+    await next;
+    return result;
+  }
+
+  private async performRuntimeConfigUpdate(
+    patch: { model?: string; effort?: string; clearEffort?: boolean },
+  ): Promise<FreeLoopLiveConfigResult> {
+    if (this.closed) return { status: 'unavailable' };
+    const nextModel = typeof patch.model === 'string' && patch.model.trim() ? patch.model.trim() : undefined;
+    const rawEffort = typeof patch.effort === 'string' && patch.effort.trim() ? patch.effort.trim().toLowerCase() : undefined;
+    const clearEffort = patch.clearEffort === true && !rawEffort;
+    if (!nextModel && !rawEffort && !clearEffort) return { status: 'invalid' };
+    if (rawEffort && !isFreeLoopEffort(rawEffort)) {
+      return { status: 'invalid', choices: [...FREELOOP_REASONING_EFFORTS] };
+    }
+    const nextEffort: CodexReasoningEffort | undefined = rawEffort && isFreeLoopEffort(rawEffort) ? rawEffort : undefined;
+    if (nextModel && (nextModel.length > 256 || /[\r\n\0]/.test(nextModel))) {
+      return { status: 'invalid' };
+    }
+
+    const conn = this.conn;
+    const warmIdle = !this.busy && !!conn && !conn.dead && !conn.closing && !conn.failure && !!conn.sessionId;
+
+    if (warmIdle && conn && conn.sessionId) {
+      if (nextModel && !conn.setModelSupported && !conn.setConfigOptionSupported) {
+        return { status: 'unavailable' };
+      }
+      if ((nextEffort || clearEffort) && !conn.setConfigOptionSupported) {
+        return { status: 'unavailable' };
+      }
+      const prevModel = this.desiredModel ?? 'auto';
+      let modelChanged = false;
+      try {
+        if (nextModel) {
+          const modelRes = conn.setModelSupported
+            ? await conn.rpc('session/set_model', { sessionId: conn.sessionId, modelId: nextModel })
+            : await conn.rpc('session/set_config_option', { sessionId: conn.sessionId, configId: 'model', value: nextModel });
+          this.emitRuntimeFromPayload(modelRes, conn.sessionId);
+          modelChanged = true;
+        }
+        if (nextEffort || clearEffort) {
+          const effortRes = await conn.rpc('session/set_config_option', {
+            sessionId: conn.sessionId,
+            configId: 'reasoning_effort',
+            value: clearEffort ? 'default' : nextEffort!,
+          });
+          this.emitRuntimeFromPayload(effortRes, conn.sessionId);
+        }
+      } catch (err) {
+        if (modelChanged && !conn.dead && !conn.closing && !conn.failure && conn.sessionId) {
+          try {
+            await conn.rpc('session/set_model', { sessionId: conn.sessionId, modelId: prevModel });
+          } catch { /* best-effort rollback */ }
+        }
+        if (err instanceof FreeLoopRpcError) {
+          if (err.rpcCode === -32601) return { status: 'unavailable' };
+          if (err.rpcCode === -32602) {
+            return {
+              status: 'invalid',
+              ...(nextEffort ? { choices: [...FREELOOP_REASONING_EFFORTS] } : {}),
+            };
+          }
+        }
+        return { status: 'error' };
+      }
+      if (nextModel) {
+        this.desiredModel = nextModel.toLowerCase() === 'auto' ? undefined : nextModel;
+        if (this.pendingConfig) delete this.pendingConfig.model;
+      }
+      if (nextEffort) {
+        this.desiredEffort = nextEffort;
+        if (this.pendingConfig) { delete this.pendingConfig.effort; delete this.pendingConfig.clearEffort; }
+      } else if (clearEffort) {
+        this.desiredEffort = undefined;
+        if (this.pendingConfig) { delete this.pendingConfig.effort; delete this.pendingConfig.clearEffort; }
+      }
+      if (this.pendingConfig && !this.pendingConfig.model && !this.pendingConfig.effort && !this.pendingConfig.clearEffort) {
+        this.pendingConfig = undefined;
+      }
+      return nextModel ? { status: 'applied' } : { status: 'future_only', reason: 'cli_next_turn' };
+    }
+
+    // Busy turn: never switch models mid-turn; effort-only updates queue for the next turn.
+    if (this.busy) {
+      if (nextModel || clearEffort) return { status: 'unavailable' };
+      if (!nextEffort) return { status: 'invalid', choices: [...FREELOOP_REASONING_EFFORTS] };
+      this.desiredEffort = nextEffort;
+      this.pendingConfig = { ...this.pendingConfig, effort: nextEffort, clearEffort: undefined };
+      return { status: 'future_only', reason: 'cli_next_turn' };
+    }
+
+    // Cold idle (no live ACP subprocess yet): persist desired config for the next spawn.
+    if (nextModel) {
+      this.desiredModel = nextModel.toLowerCase() === 'auto' ? undefined : nextModel;
+    }
+    if (nextEffort) {
+      this.desiredEffort = nextEffort;
+    } else if (clearEffort) {
+      this.desiredEffort = undefined;
+    }
+    if (this.nativeSessionId) {
+      this.opts.onRuntimeState?.({
+        nativeSessionId: this.nativeSessionId,
+        ...(this.desiredModel ? { model: this.desiredModel } : {}),
+        ...(nextEffort ? { reasoningEffort: nextEffort } : clearEffort ? { reasoningEffort: null } : {}),
+      });
+    }
+    return nextModel ? { status: 'applied' } : { status: 'future_only', reason: 'cli_next_turn' };
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     const conn = this.conn;
@@ -936,6 +1210,7 @@ export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSign
     sessionsDir: opts.sessionsDir,
     nativeSessionId: opts.nativeSessionId,
     model: opts.model,
+    reasoningEffort: opts.reasoningEffort,
     mcpConfig: opts.mcpConfig,
     mcpOAuthTokens: opts.mcpOAuthTokens,
     mcpServers: opts.mcpServers,

@@ -94,7 +94,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateFreeLoopEffort, updateFreeLoopRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -2370,7 +2370,7 @@ export async function reconcileRetiredEffortTaskInput(
   const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
     && ds.session.workerGeneration === generation
-    && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+    && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
     && ds.session.status === 'active';
   if (confirmation.terminal && confirmation.inputHash === replay.inputHash) {
     try { await replay.checkpoint(ds.session, current); }
@@ -2380,7 +2380,7 @@ export async function reconcileRetiredEffortTaskInput(
   }
   if (confirmation.inputHash === replay.inputHash && confirmation.effort === command?.effort
     && (committed || (confirmation.cliId === cliId
-      && (!((cliId === 'atomcode' || cliId === 'qodercli') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
+      && (!((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
       && confirmation.workerGeneration === workerGeneration && confirmation.sessionWorkerGeneration === generation))) return false;
   const auditedSenderFlip = recordEffortTaskSenderFlip(confirmation, message, nativeAudit);
   if (auditedSenderFlip) logger.warn(`[${larkAppId}] retired effort sender flip ${message.messageId}: ${JSON.stringify(confirmation.senderFlipAudit)}`);
@@ -3067,8 +3067,11 @@ export async function handleCommand(
           const applyNow = ds.worker && !ds.worker.killed && sessionAcceptsDirectCommand(ds)
             && !ds.adoptedFrom && !isRemoteBackendSession(ds);
           const sessionCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-          if (applyNow && sessionCliId === 'atomcode') {
-            const live = await updateAtomcodeRuntimeConfig(ds);
+          if (applyNow && (sessionCliId === 'atomcode' || sessionCliId === 'freeloop')) {
+            const liveLabel = sessionCliId === 'freeloop' ? 'FreeLoop' : 'AtomCode';
+            const live = sessionCliId === 'freeloop'
+              ? await updateFreeLoopRuntimeConfig(ds)
+              : await updateAtomcodeRuntimeConfig(ds);
             if (live.status === 'applied' || live.status === 'future_only') {
               const suffix = live.status === 'applied'
                 ? '，已实时热切换生效（无需重启 CLI）。'
@@ -3091,15 +3094,15 @@ export async function handleCommand(
                   // writeSessionModelPin 写库失败时会把内存 pin 补偿回滚到本次回滚调用前的
                   // 被拒 pin 并 rethrow；空吞会让用户误以为已恢复，后续启动仍解析被拒配置。
                   rollbackFailed = true;
-                  logger.warn(`[${logTag}] AtomCode /modelpin 非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+                  logger.warn(`[${logTag}] ${liveLabel} /modelpin 非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
                 }
               }
               if (rollbackFailed) {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，实时切换未生效；但话题模型设置回滚失败（会话存储写入异常），当前保存的仍是本次被拒绝的配置。请稍后用受支持的模型/强度重新执行 /modelpin。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，实时切换未生效；但话题模型设置回滚失败（会话存储写入异常），当前保存的仍是本次被拒绝的配置。请稍后用受支持的模型/强度重新执行 /modelpin。`);
               } else if (pinReplacedConcurrently) {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，本次设置未生效；话题固定期间已有更新的设置，当前保留最新的话题模型设置。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，本次设置未生效；话题固定期间已有更新的设置，当前保留最新的话题模型设置。`);
               } else {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
               }
               break;
             }
@@ -3243,9 +3246,11 @@ export async function handleCommand(
         if (!effortCommand) {
           const usageKey = cliId === 'atomcode'
             ? 'cmd.effort.atomcode_usage'
-            : cliId === 'qodercli'
-              ? 'cmd.effort.qoder_usage'
-              : 'cmd.effort.usage';
+            : cliId === 'freeloop'
+              ? 'cmd.effort.freeloop_usage'
+              : cliId === 'qodercli'
+                ? 'cmd.effort.qoder_usage'
+                : 'cmd.effort.usage';
           await sessionReply(rootId, t(usageKey, undefined, loc));
           break;
         }
@@ -3259,7 +3264,7 @@ export async function handleCommand(
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
+          && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
         // Unconfirmed commands keep their original first-await/native IPC order.
         if (confirmation && await reconcileRetiredEffortTaskInput(ds, rootId, message, deps, larkAppId!)) break;
         if (replay && !confirmation && (ds.session.codexEffortTaskConfirmations?.length ?? 0) >= 64
@@ -3276,7 +3281,7 @@ export async function handleCommand(
           ? new Promise<import('../types.js').QoderConfigResult>(resolve => { resolveQoderDeferred = resolve; })
           : undefined;
         let result: import('../types.js').CodexAppEffortResult = confirmation
-          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' ? 'cli_next_turn' : undefined }
+          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop' ? 'cli_next_turn' : undefined }
           : cliId === 'qodercli'
             ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
               { source: 'command', setBy: message.senderId }, async deferred => {
@@ -3294,7 +3299,9 @@ export async function handleCommand(
               ? updateCodexCliEffort
               : cliId === 'atomcode'
                 ? updateAtomcodeEffort
-                : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
+                : cliId === 'freeloop'
+                  ? updateFreeLoopEffort
+                  : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const selectionAtConfirmation = JSON.stringify([
           ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
           ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
@@ -3344,9 +3351,11 @@ export async function handleCommand(
             ? 'cmd.effort.invalid_without_choices'
             : result.status === 'unavailable' && cliId === 'atomcode'
               ? 'cmd.effort.atomcode_unavailable'
-              : result.status === 'unavailable' && cliId === 'qodercli'
-                ? 'cmd.effort.qoder_unavailable'
-                : `cmd.effort.${result.status}`;
+              : result.status === 'unavailable' && cliId === 'freeloop'
+                ? 'cmd.effort.freeloop_unavailable'
+                : result.status === 'unavailable' && cliId === 'qodercli'
+                  ? 'cmd.effort.qoder_unavailable'
+                  : `cmd.effort.${result.status}`;
         try {
           await sessionReply(rootId, t(replyKey, {
             effort, choices: result.choices?.join(', ') ?? '',
@@ -8950,10 +8959,12 @@ export async function handleCommand(
           t('help.heading_session', undefined, loc),
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
-            : helpCliId === 'qodercli'
-              ? [t('cmd.effort.qoder_usage', undefined, loc)]
-              : ['codex', 'codex-app'].includes(helpCliId)
-                ? [t('cmd.effort.usage', undefined, loc)] : []),
+            : helpCliId === 'freeloop'
+              ? [t('cmd.effort.freeloop_usage', undefined, loc)]
+              : helpCliId === 'qodercli'
+                ? [t('cmd.effort.qoder_usage', undefined, loc)]
+                : ['codex', 'codex-app'].includes(helpCliId)
+                  ? [t('cmd.effort.usage', undefined, loc)] : []),
           t('help.close', { cliName }, loc),
           t('help.dismiss', undefined, loc),
           t('help.cleanup_wt', undefined, loc),

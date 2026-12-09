@@ -966,4 +966,207 @@ describe('FreeLoop ACP transport', () => {
     expect(steerRpc.params.prompt).toHaveLength(2);
     expect(steerRpc.params.prompt[1]).toMatchObject({ type: 'image', mimeType: 'image/png', data: tinyPngB64 });
   });
+
+  it('FreeLoopAcpSession hot-switches model and reasoning effort via ACP without respawning and handles busy/legacy fallbacks', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-live-cfg-'));
+    tempDirs.push(dir);
+    const logPath = join(dir, 'rpc.jsonl');
+    const serverBin = makeFakeFreeLoopBin(`
+      import { appendFileSync } from 'node:fs';
+      import readline from 'node:readline';
+      const log = (ev) => appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(ev) + '\\n');
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      let model = process.argv.includes('--model') ? process.argv[process.argv.indexOf('--model') + 1] : 'auto';
+      let effort = process.argv.includes('--reasoning-effort') ? process.argv[process.argv.indexOf('--reasoning-effort') + 1] : '';
+      log({ type: 'spawn', argv: process.argv.slice(2), model, effort });
+      const configOptions = () => [
+        { id: 'model', type: 'select', currentValue: model, options: [{ value: 'auto', name: 'Auto' }, { value: 'm-a', name: 'm-a' }, { value: 'm-b', name: 'm-b' }] },
+        { id: 'reasoning_effort', type: 'select', currentValue: effort, options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
+      ];
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        log({ method: msg.method, params: msg.params });
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { steer: true, setModel: true, setConfigOption: true } } } });
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-live-1', configOptions: configOptions() } });
+        } else if (msg.method === 'session/set_model') {
+          model = msg.params.modelId;
+          send({ method: 'session/update', params: { sessionId: 'fl-live-1', update: { sessionUpdate: 'config_option_update', configOptions: configOptions() } } });
+          send({ id: msg.id, result: { modelId: model, configOptions: configOptions() } });
+        } else if (msg.method === 'session/set_config_option') {
+          if (msg.params.configId === 'reasoning_effort') {
+            const val = String(msg.params.value);
+            if (val === 'default' || val === '') effort = '';
+            else if (['low', 'medium', 'high'].includes(val)) effort = val;
+            else { send({ id: msg.id, error: { code: -32602, message: 'Invalid effort' } }); return; }
+          }
+          send({ method: 'session/update', params: { sessionId: 'fl-live-1', update: { sessionUpdate: 'config_option_update', configOptions: configOptions() } } });
+          send({ id: msg.id, result: { configOptions: configOptions() } });
+        } else if (msg.method === 'session/prompt') {
+          const text = msg.params.prompt[0].text;
+          const reply = () => {
+            send({ method: 'session/update', params: { sessionId: 'fl-live-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: text + '|' + model + '|' + (effort || 'default') } } } });
+            send({ id: msg.id, result: { stopReason: 'end_turn' } });
+          };
+          if (text === 'slow') setTimeout(reply, 120);
+          else reply();
+        }
+      });
+    `);
+
+    const observed: Array<Record<string, unknown>> = [];
+    const session = new FreeLoopAcpSession({
+      executable: serverBin,
+      cwd: dir,
+      env: process.env,
+      model: 'm-a',
+      reasoningEffort: 'low',
+      onRuntimeState: (state) => observed.push({ ...state }),
+    });
+
+    try {
+      const r1 = await session.prompt('t1', {}, new AbortController().signal);
+      expect(r1.content).toBe('t1|m-a|low');
+
+      // Warm idle hot-switch both model and effort without respawning
+      const u1 = await session.updateRuntimeConfig({ model: 'm-b', effort: 'high' });
+      expect(u1).toEqual({ status: 'applied' });
+
+      const r2 = await session.prompt('t2', {}, new AbortController().signal);
+      expect(r2.content).toBe('t2|m-b|high');
+
+      // Invalid effort rejected with choices
+      const bad = await session.updateRuntimeConfig({ effort: 'ultra' });
+      expect(bad).toEqual({ status: 'invalid', choices: ['low', 'medium', 'high'] });
+
+      // While busy: model change rejected (unavailable), effort-only queued for next turn
+      const slowPromise = session.prompt('slow', {}, new AbortController().signal);
+      await new Promise(r => setTimeout(r, 25));
+      expect(await session.updateRuntimeConfig({ model: 'm-a' })).toEqual({ status: 'unavailable' });
+      expect(await session.updateRuntimeConfig({ effort: 'medium' })).toEqual({ status: 'future_only', reason: 'cli_next_turn' });
+      const rSlow = await slowPromise;
+      expect(rSlow.content).toBe('slow|m-b|high');
+
+      // Next turn flushes queued effort automatically
+      const r3 = await session.prompt('t3', {}, new AbortController().signal);
+      expect(r3.content).toBe('t3|m-b|medium');
+
+      // Reset to auto + default effort without respawning
+      const reset = await session.updateRuntimeConfig({ model: 'auto', clearEffort: true });
+      expect(reset).toEqual({ status: 'applied' });
+      const r4 = await session.prompt('t4', {}, new AbortController().signal);
+      expect(r4.content).toBe('t4|auto|default');
+
+      const events = readFileSync(logPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+      expect(events.filter(e => e.type === 'spawn')).toHaveLength(1);
+      expect(observed.some(o => o.model === 'm-b' && o.reasoningEffort === 'high')).toBe(true);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('freeloop-runner handles framed effort/config controls and emits runtime, reasoning_observed, and control results', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-runner-cfg-'));
+    tempDirs.push(dir);
+    const serverBin = makeFakeFreeLoopBin(`
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      let model = process.argv.includes('--model') ? process.argv[process.argv.indexOf('--model') + 1] : 'auto';
+      let effort = process.argv.includes('--reasoning-effort') ? process.argv[process.argv.indexOf('--reasoning-effort') + 1] : '';
+      const configOptions = () => [
+        { id: 'model', type: 'select', currentValue: model, options: [] },
+        { id: 'reasoning_effort', type: 'select', currentValue: effort, options: [] },
+      ];
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { steer: true, setModel: true, setConfigOption: true } } } });
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-runner-cfg', configOptions: configOptions() } });
+        } else if (msg.method === 'session/set_model') {
+          model = msg.params.modelId;
+          send({ id: msg.id, result: { modelId: model, configOptions: configOptions() } });
+        } else if (msg.method === 'session/set_config_option') {
+          effort = msg.params.value === 'default' ? '' : msg.params.value;
+          send({ id: msg.id, result: { configOptions: configOptions() } });
+        } else if (msg.method === 'session/prompt') {
+          const text = msg.params.prompt[0].text;
+          send({ method: 'session/update', params: { sessionId: 'fl-runner-cfg', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: text + ':' + model + ':' + effort } } } });
+          send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+    `);
+
+    const runnerScript = join(process.cwd(), 'src/freeloop-runner.ts');
+    const child = spawn(process.execPath, [
+      '--import', 'tsx', runnerScript,
+      '--freeloop-bin', serverBin,
+      '--cwd', dir,
+      '--model', 'm-init',
+      '--reasoning-effort', 'low',
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+
+    const decoder = new RunnerControlDecoder();
+    const records: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    let readyCount = 0;
+    const waiters: Array<() => void> = [];
+    const waitFor = (pred: () => boolean, timeoutMs = 8000) => new Promise<void>((resolve, reject) => {
+      if (pred()) { resolve(); return; }
+      const timer = setTimeout(() => reject(new Error('waitFor timed out')), timeoutMs);
+      const check = () => {
+        if (pred()) { clearTimeout(timer); resolve(); }
+      };
+      waiters.push(check);
+    });
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const cleaned = decoder.push(chunk.toString('utf8'), true, body => {
+        const sep = body.indexOf(':');
+        if (sep < 0) return;
+        const kind = body.slice(0, sep);
+        const payload = JSON.parse(Buffer.from(body.slice(sep + 1), 'base64').toString('utf8'));
+        records.push({ kind, payload });
+      });
+      for (const line of cleaned.split('\n')) {
+        if (line.trim() === '›') readyCount += 1;
+      }
+      for (const w of waiters.slice()) w();
+    });
+
+    const writeControl = (obj: Record<string, unknown>) => {
+      const encoded = Buffer.from(JSON.stringify(obj)).toString('base64');
+      child.stdin.write(`::botmux-freeloop:${encoded}\n`);
+    };
+
+    await waitFor(() => readyCount >= 1);
+    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('turn1', undefined, 't1', undefined, undefined, 0)}\n`);
+    await waitFor(() => readyCount >= 2);
+
+    writeControl({ type: 'effort', requestId: 'req-eff-1', effort: 'high' });
+    await waitFor(() => records.some(r => r.kind === 'effort_result' && r.payload.requestId === 'req-eff-1'));
+
+    writeControl({ type: 'config', requestId: 'req-cfg-1', model: 'm-next', effort: 'medium' });
+    await waitFor(() => records.some(r => r.kind === 'config_result' && r.payload.requestId === 'req-cfg-1'));
+
+    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('turn2', undefined, 't2', undefined, undefined, 0)}\n`);
+    await waitFor(() => readyCount >= 3);
+
+    child.stdin.end();
+    await new Promise<void>(r => child.once('close', () => r()));
+
+    expect(records.find(r => r.kind === 'effort_result' && r.payload.requestId === 'req-eff-1')?.payload).toMatchObject({
+      status: 'future_only',
+      reason: 'cli_next_turn',
+    });
+    expect(records.find(r => r.kind === 'config_result' && r.payload.requestId === 'req-cfg-1')?.payload).toMatchObject({
+      status: 'applied',
+    });
+    expect(records.some(r => r.kind === 'runtime' && r.payload.threadId === 'fl-runner-cfg' && r.payload.model === 'm-next' && r.payload.reasoningEffort === 'medium')).toBe(true);
+    expect(records.some(r => r.kind === 'reasoning_observed' && r.payload.nativeSessionId === 'fl-runner-cfg' && r.payload.reasoningEffort === 'medium')).toBe(true);
+    const finals = records.filter(r => r.kind === 'final');
+    expect(finals.map(f => f.payload.content)).toEqual(['turn1:m-init:low', 'turn2:m-next:medium']);
+  });
 });
