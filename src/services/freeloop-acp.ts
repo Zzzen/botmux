@@ -98,6 +98,7 @@ export interface FreeLoopAcpSessionOptions {
   env: NodeJS.ProcessEnv;
   sessionsDir?: string;
   nativeSessionId?: string;
+  forkFromSessionId?: string;
   model?: string;
   reasoningEffort?: string;
   mcpConfig?: string;
@@ -833,6 +834,7 @@ export class FreeLoopAcpSession {
   private readonly opts: FreeLoopAcpSessionOptions;
   private readonly mcpServers: FreeLoopAcpMcpServer[];
   private nativeSessionId?: string;
+  private pendingForkFromSessionId?: string;
   private desiredModel?: string;
   private desiredEffort?: CodexReasoningEffort;
   private pendingConfig?: { model?: string; effort?: CodexReasoningEffort; clearEffort?: boolean };
@@ -847,6 +849,7 @@ export class FreeLoopAcpSession {
   constructor(opts: FreeLoopAcpSessionOptions) {
     this.opts = opts;
     this.nativeSessionId = opts.nativeSessionId?.trim() || undefined;
+    this.pendingForkFromSessionId = this.nativeSessionId ? undefined : opts.forkFromSessionId?.trim() || undefined;
     const rawModel = opts.model?.trim();
     this.desiredModel = rawModel && rawModel.toLowerCase() !== 'auto' ? rawModel : undefined;
     const rawEffort = opts.reasoningEffort?.trim().toLowerCase();
@@ -907,6 +910,12 @@ export class FreeLoopAcpSession {
         clientInfo: { name: 'botmux', version: '1' },
       });
       if (initialized.protocolVersion !== 1) throw new Error('FreeLoop ACP protocol version unsupported');
+      const forkSupported = isObject(initialized.agentCapabilities)
+        && ((isObject(initialized.agentCapabilities.sessionCapabilities) && isObject(initialized.agentCapabilities.sessionCapabilities.fork))
+          || (isObject(initialized.agentCapabilities._meta) && initialized.agentCapabilities._meta.fork === true));
+      if (this.pendingForkFromSessionId && !forkSupported) {
+        throw new Error('FreeLoop ACP session/fork unsupported');
+      }
       if (this.nativeSessionId && (!isObject(initialized.agentCapabilities) || initialized.agentCapabilities.loadSession !== true)) {
         throw new Error('FreeLoop ACP exact session restore unsupported');
       }
@@ -926,17 +935,21 @@ export class FreeLoopAcpSession {
         && initialized.agentCapabilities._meta.setConfigOption === true;
       if (!conn.steerSupported) conn.rejectBufferedSteers(turn);
 
-      const method = this.nativeSessionId ? 'session/load' : 'session/new';
+      const forkSourceId = !this.nativeSessionId ? this.pendingForkFromSessionId : undefined;
+      const method = forkSourceId ? 'session/fork' : this.nativeSessionId ? 'session/load' : 'session/new';
       const control = await conn.rpc(method, {
         cwd: this.opts.cwd,
         mcpServers: this.mcpServers,
-        ...(this.nativeSessionId ? { sessionId: this.nativeSessionId } : {}),
+        ...(forkSourceId ? { sessionId: forkSourceId } : this.nativeSessionId ? { sessionId: this.nativeSessionId } : {}),
       });
-      const sessionId = this.nativeSessionId ?? (typeof control.sessionId === 'string' ? control.sessionId : undefined);
+      const sessionId = forkSourceId
+        ? (typeof control.sessionId === 'string' && control.sessionId !== forkSourceId ? control.sessionId : undefined)
+        : (this.nativeSessionId ?? (typeof control.sessionId === 'string' ? control.sessionId : undefined));
       if (!sessionId || (control.sessionId !== undefined && control.sessionId !== sessionId)) {
         throw new Error('FreeLoop ACP native session identity invalid');
       }
       this.nativeSessionId = sessionId;
+      this.pendingForkFromSessionId = undefined;
       conn.sessionId = sessionId;
       // Clear pendingConfig only if no newer config update arrived while initialize/session was in flight.
       if (this.configEpoch === spawnEpoch) {

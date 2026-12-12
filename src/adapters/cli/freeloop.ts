@@ -106,8 +106,8 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
       return pkgRoot ? [pkgRoot] : [];
     },
     buildArgs({ resume, resumeSessionId, workingDir, model, reasoningEffort, turnTimeoutMs, forkSession, env }) {
-      if (resume && forkSession) {
-        throw new Error('FreeLoop ACP adapter does not support session forks; create a new topic instead.');
+      if (forkSession && (!resume || !resumeSessionId)) {
+        throw new Error('FreeLoop ACP session fork requires an existing native session ID.');
       }
       const nativeEnv = { ...process.env, ...env };
       dataDir = freeloopDataDir(nativeEnv);
@@ -131,7 +131,9 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
       ];
       if (nodeBin) args.push('--node-bin', nodeBin);
       if (workingDir) args.push('--cwd', workingDir);
-      if (resume && resumeSessionId) args.push('--native-session-id', resumeSessionId);
+      if (resume && resumeSessionId) {
+        args.push(forkSession ? '--fork-from' : '--native-session-id', resumeSessionId);
+      }
       const selectedModel = model?.trim();
       if (selectedModel && selectedModel.toLowerCase() !== 'auto') {
         args.push('--model', selectedModel);
