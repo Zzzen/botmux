@@ -293,6 +293,7 @@ const session = new FreeLoopAcpSession({
   env: nativeEnv,
   sessionsDir,
   nativeSessionId,
+  forkFromSessionId,
   model: values.get('--model'),
   reasoningEffort,
   mcpConfig,
@@ -543,7 +544,6 @@ function receive(line: string): void {
                 hostTurnId: target.turn.turnId,
                 ...(target.turn.dispatchAttempt !== undefined ? { hostDispatchAttempt: target.turn.dispatchAttempt } : {}),
                 ...(nativeSessionId ? { nativeSessionId } : {}),
-  ...(forkFromSessionId ? { forkFromSessionId } : {}),
               });
             }
           }
