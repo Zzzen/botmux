@@ -4,6 +4,7 @@ import {
   cliSupportsCompactAction,
   narrowFramedPassthroughCommands,
 } from '../src/core/passthrough-commands.js';
+import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
 import { rewriteFreeLoopCompactPrompt } from '../src/services/freeloop-compact.js';
 
 describe('FreeLoop proactive /compact support', () => {
@@ -11,6 +12,7 @@ describe('FreeLoop proactive /compact support', () => {
     expect(cliHasNoRawPassthroughSurface('freeloop')).toBe(true);
     expect(cliSupportsCompactAction('freeloop')).toBe(true);
     expect(narrowFramedPassthroughCommands('freeloop')).toEqual(['/compact']);
+    expect(minimaxCompactQueueSuppressesPromptReady('freeloop', [{ content: '/compact' }])).toBe(true);
   });
 
   it('rewrites /compact and /compact <focus> into a FreeHand proactive transcript.json reminder', () => {
