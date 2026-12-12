@@ -2,6 +2,8 @@
 /** Long-lived Botmux framed stdin/OSC bridge around a persistent FreeLoop ACP v1 server (`freeloop acp`). */
 import { delimiter, dirname, resolve } from 'node:path';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
+import { isCompactCommandContent } from './core/passthrough-commands.js';
+import { rewriteFreeLoopCompactPrompt } from './services/freeloop-compact.js';
 import { resolveFrozenAcpGatewayServer } from './core/plugins/mcp/gateway-installer.js';
 import {
   extractAttachmentImagePaths,
@@ -344,7 +346,7 @@ async function drain(): Promise<void> {
       output.line('[FreeLoop] running…');
       try {
         const result = await session.prompt(
-          turn.content,
+          rewriteFreeLoopCompactPrompt(turn.content),
           {
             onController(acp) {
               currentTurn.acp = acp;
@@ -518,7 +520,8 @@ function receive(line: string): void {
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     };
     const target = active;
-    if (target && !target.controller.signal.aborted && target.acp) {
+    // /compact is a turn-boundary self-management reminder; queue sequentially instead of steering mid-turn.
+    if (target && !target.controller.signal.aborted && target.acp && !isCompactCommandContent(incoming.content)) {
       target.steerChain = target.steerChain.then(async () => {
         if (closing) return;
         const accepted = active === target && !target.controller.signal.aborted && target.acp
