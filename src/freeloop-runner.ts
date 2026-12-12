@@ -29,6 +29,7 @@ const ALLOWED_FLAGS = new Set([
   '--sessions-dir',
   '--cwd',
   '--native-session-id',
+  '--fork-from',
   '--model',
   '--reasoning-effort',
   '--turn-timeout-ms',
@@ -231,6 +232,11 @@ interface ActiveTurnState {
 }
 
 let nativeSessionId = values.get('--native-session-id');
+const forkFromSessionId = values.get('--fork-from');
+if (nativeSessionId && forkFromSessionId) {
+  output.error('FreeLoop runner: cannot combine --native-session-id and --fork-from\n');
+  process.exit(2);
+}
 let active: ActiveTurnState | undefined;
 let processing = false;
 let closing = false;
@@ -537,6 +543,7 @@ function receive(line: string): void {
                 hostTurnId: target.turn.turnId,
                 ...(target.turn.dispatchAttempt !== undefined ? { hostDispatchAttempt: target.turn.dispatchAttempt } : {}),
                 ...(nativeSessionId ? { nativeSessionId } : {}),
+  ...(forkFromSessionId ? { forkFromSessionId } : {}),
               });
             }
           }
