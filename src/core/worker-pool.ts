@@ -27998,7 +27998,7 @@ function forkWorkerPrepared(
     // Codex App no-progress nudge tuning: read live from bot config so
     // /config set noProgressNotify takes effect on the next worker fork
     // without recreating the session (same pattern as turnTimeoutMs).
-    noProgressNotify: isCodexAppCliId(agentCfg.cliId) || agentCfg.cliId === 'codex' ? botCfg.noProgressNotify : undefined,
+    noProgressNotify: isCodexAppCliId(agentCfg.cliId) || agentCfg.cliId === 'codex' || agentCfg.cliId === 'freeloop' ? botCfg.noProgressNotify : undefined,
     codexBrowser: botCfg.codexBrowser,
     // Existing App Server attachment owns neither an app-server nor a JSON-RPC
     // input channel. It is a normal official remote TUI, so all user input goes
@@ -29137,7 +29137,7 @@ function setupWorkerHandlers(
   };
   // Opt-in, daemon-owned watchdog: it still ticks when the CLI/model stops
   // producing events. Never run it for App, synthetic turns or silent listeners.
-  const cliNoticeEnabled = () => ds.session.cliId === 'codex'
+  const cliNoticeEnabled = () => (ds.session.cliId === 'codex' || ds.session.cliId === 'freeloop')
     && getBot(ds.larkAppId).config.noProgressNotify?.cliEnabled === true
     && getBot(ds.larkAppId).config.noProgressNotify?.enabled !== false;
   // A retiring owner may only finish known cards during its bounded drain.
