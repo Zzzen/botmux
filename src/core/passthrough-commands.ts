@@ -160,7 +160,29 @@ export function cliSupportsCompactAction(
   cliId: string | undefined,
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || !cliHasNoRawPassthroughSurface(cliId, opts);
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop' || !cliHasNoRawPassthroughSurface(cliId, opts);
+}
+
+/** Framed runner CLIs with no general raw-passthrough TUI surface that still
+ * accept a narrow fixed set of slash commands via their framed stdin protocol
+ * (bypassing BotMux's `<sender><user_message>` XML envelope). Kept alongside
+ * {@link NO_RAW_PASSTHROUGH_CLI_IDS} so `resolvePassthroughCommands` and
+ * `/list-slash-command` stay in lockstep while preserving
+ * `cliHasNoRawPassthroughSurface(cliId) === true` for TUI-only surfaces. */
+const NARROW_FRAMED_PASSTHROUGH_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  freeloop: ['/compact'],
+};
+
+export function narrowFramedPassthroughCommands(cliId: string | undefined): readonly string[] {
+  if (!cliId) return [];
+  return NARROW_FRAMED_PASSTHROUGH_COMMANDS[cliId] ?? [];
+}
+
+/** True when raw CLI input is a `/compact` command-family invocation (bare or with focus args). */
+export function isCompactCommandContent(content: string | undefined | null): boolean {
+  if (!content) return false;
+  const firstToken = content.trim().split(/\s+/, 1)[0] ?? '';
+  return firstToken.toLowerCase() === '/compact';
 }
 
 /** Session model picker and reply-card model switching can also use FreeLoop's
