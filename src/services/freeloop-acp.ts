@@ -82,7 +82,6 @@ export type FreeLoopMcpServersInput =
 
 export interface FreeLoopAcpRuntimeState {
   nativeSessionId?: string;
-  forkFromSessionId?: string;
   model?: string;
   reasoningEffort?: CodexReasoningEffort | null;
 }
@@ -99,6 +98,7 @@ export interface FreeLoopAcpSessionOptions {
   env: NodeJS.ProcessEnv;
   sessionsDir?: string;
   nativeSessionId?: string;
+  forkFromSessionId?: string;
   model?: string;
   reasoningEffort?: string;
   mcpConfig?: string;
