@@ -437,7 +437,6 @@ async function drain(): Promise<void> {
       finishDisplay();
       if (!closing) {
         output.line('›');
-output.programStatus('idle', 'freeloop');
         if (queue.length === 0) output.programStatus('idle', 'freeloop');
       }
     }
@@ -628,3 +627,4 @@ process.stdin.resume();
 if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
 output.line('FreeLoop ACP runner ready.');
 output.line('›');
+output.programStatus('idle', 'freeloop');
