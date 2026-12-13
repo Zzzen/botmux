@@ -32543,6 +32543,11 @@ async function handleTrustedCodexAppMarker(
         ...(currentBotmuxDispatchAttempt !== undefined ? { hostDispatchAttempt: currentBotmuxDispatchAttempt } : {}),
       },
     );
+    send({
+      type: 'steer_accepted',
+      appTurnId: hostTurnId,
+      turnId: steeredTurnId,
+    });
     return true;
   }
 
