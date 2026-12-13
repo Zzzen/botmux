@@ -4,6 +4,7 @@ import { delimiter, dirname, resolve } from 'node:path';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { isCompactCommandContent } from './core/passthrough-commands.js';
 import { rewriteFreeLoopCompactPrompt } from './services/freeloop-compact.js';
+import { FreeLoopCotCollector, batchFreeLoopCotEntries } from './services/freeloop-cot.js';
 import { resolveFrozenAcpGatewayServer } from './core/plugins/mcp/gateway-installer.js';
 import {
   extractAttachmentImagePaths,
@@ -343,6 +344,18 @@ async function drain(): Promise<void> {
       const turnTimer = timeoutMs
         ? setTimeout(() => controller.abort('turn_budget_exhausted'), timeoutMs)
         : undefined;
+      const cot = new FreeLoopCotCollector();
+      const emitCot = (entries: ReturnType<InstanceType<typeof FreeLoopCotCollector>['observe']>) => {
+        if (closing || controller.signal.aborted || entries.length === 0) return;
+        for (const batch of batchFreeLoopCotEntries(entries)) {
+          output.marker('cot', {
+            entries: batch,
+            ...(turn.turnId ? { turnId: turn.turnId } : {}),
+            ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+          });
+        }
+      };
+      output.programStatus('working', 'freeloop');
       output.line('[FreeLoop] running…');
       try {
         const result = await session.prompt(
@@ -372,11 +385,17 @@ async function drain(): Promise<void> {
             onText(text) {
               displayChunk(text);
             },
+            onUpdate(update) {
+              if (closing) return;
+              // CoT is strictly cosmetic: never let a display error tear down the ACP wire.
+              try { emitCot(cot.observe(update)); } catch { /* ignore */ }
+            },
           },
           controller.signal,
           turn.images,
         );
         await currentTurn.steerChain;
+        try { emitCot(cot.flush()); } catch { /* ignore */ }
         finishDisplay();
         output.marker('final', {
           content: result.content,
@@ -418,7 +437,10 @@ async function drain(): Promise<void> {
         if (active === currentTurn) active = undefined;
       }
       finishDisplay();
-      if (!closing) output.line('›');
+      if (!closing) {
+        output.line('›');
+        if (queue.length === 0) output.programStatus('idle', 'freeloop');
+      }
     }
   } finally {
     processing = false;
@@ -608,3 +630,4 @@ process.stdin.resume();
 if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
 output.line('FreeLoop ACP runner ready.');
 output.line('›');
+output.programStatus('idle', 'freeloop');

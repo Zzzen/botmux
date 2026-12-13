@@ -111,7 +111,9 @@ export interface FreeLoopAcpTurnCallbacks {
   onSession?: (id: string) => void;
   onController?: (controller: FreeLoopAcpController) => void;
   onText?: (text: string) => void;
+  onThought?: (text: string) => void;
   onTool?: (title: string) => void;
+  onUpdate?: (update: Record<string, unknown>) => void;
 }
 
 export interface FreeLoopAcpOptions extends FreeLoopAcpSessionOptions, FreeLoopAcpTurnCallbacks {
@@ -747,9 +749,18 @@ class AcpConnection {
         turn.contentBytes += Buffer.byteLength(update.content.text, 'utf8');
         if (turn.contentBytes > MAX_CONTENT_BYTES) throw new Error('FreeLoop ACP response exceeds limit');
         turn.callbacks.onText?.(update.content.text);
+        turn.callbacks.onUpdate?.(update);
+      } else if (update.sessionUpdate === 'agent_thought_chunk') {
+        if (isObject(update.content) && update.content.type === 'text' && typeof update.content.text === 'string' && update.content.text) {
+          turn.callbacks.onThought?.(update.content.text);
+          turn.callbacks.onUpdate?.(update);
+        }
       } else if (update.sessionUpdate === 'tool_call') {
         turn.toolSinceText = true;
         turn.callbacks.onTool?.(typeof update.title === 'string' && update.title ? update.title : 'bash');
+        turn.callbacks.onUpdate?.(update);
+      } else if (update.sessionUpdate === 'tool_call_update' || update.sessionUpdate === 'plan') {
+        turn.callbacks.onUpdate?.(update);
       } else if (update.sessionUpdate === 'user_message_chunk') {
         turn.toolSinceText = true;
       }
