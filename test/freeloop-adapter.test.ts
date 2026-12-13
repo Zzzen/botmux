@@ -54,7 +54,7 @@ describe('FreeLoop CLI adapter', () => {
     });
   });
 
-  it('builds runner args, creates sessions dir, omits auto model, and rejects forks', () => {
+  it('builds runner args, creates sessions dir, omits auto model, and passes --fork-from on forks', () => {
     const home = makeTempDir('botmux-freeloop-home-');
     const adapter = createCliAdapterSync('freeloop', '/bin/true');
     expect(adapter.id).toBe('freeloop');
@@ -99,10 +99,20 @@ describe('FreeLoop CLI adapter', () => {
     });
     expect(autoArgs).not.toContain('--model');
 
-    expect(() => adapter.buildArgs({
+    const forkArgs = adapter.buildArgs({
       sessionId: 'S3',
       resume: true,
       resumeSessionId: 'fl-session-42',
+      forkSession: true,
+      env: { FREELOOP_HOME: home },
+    });
+    expect(forkArgs).toContain('--fork-from');
+    expect(forkArgs).toContain('fl-session-42');
+    expect(forkArgs).not.toContain('--native-session-id');
+
+    expect(() => adapter.buildArgs({
+      sessionId: 'S4',
+      resume: false,
       forkSession: true,
       env: { FREELOOP_HOME: home },
     })).toThrow(/fork/i);
