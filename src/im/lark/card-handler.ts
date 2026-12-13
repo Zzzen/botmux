@@ -6100,7 +6100,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
       const compactCliId = sessionCliId(ds);
-      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli';
+      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli' || compactCliId === 'freeloop';
       if (!cliSupportsCompactAction(compactCliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
       }

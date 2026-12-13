@@ -230,7 +230,7 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 // normalization without a circular import; imported for internal use and
 // re-exported to keep callers (daemon.ts, tests) importing from command-handler
 // unchanged.
-import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, slashInvocationHasArgs } from './passthrough-commands.js';
+import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, narrowFramedPassthroughCommands, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 import { antigravityTransport } from '../services/antigravity-transport.js';
 
@@ -443,7 +443,20 @@ export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: s
   // external message. Riff turns every write into its own remote task, so a
   // typed command never reaches a slash parser. Keep all of these on the
   // normal structured turn path.
-  if (cliHasNoRawPassthroughSurface(effectiveCliId)) return new Set();
+  if (cliHasNoRawPassthroughSurface(effectiveCliId)) {
+    const narrow = new Set(narrowFramedPassthroughCommands(effectiveCliId));
+    if (includeCustom && larkAppId && narrow.size > 0) {
+      try {
+        for (const c of getBot(larkAppId).config.disabledPassthroughCommands ?? []) {
+          const normalized = normalizePassthroughCommand(c);
+          if (normalized) narrow.delete(normalized);
+        }
+      } catch {
+        /* unknown bot */
+      }
+    }
+    return narrow;
+  }
   for (const c of resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId, transport)) {
     effective.add(c);
   }

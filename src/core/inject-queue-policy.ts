@@ -1,3 +1,4 @@
+import { isCompactCommandContent } from './passthrough-commands.js';
 /**
  * Worker inject-queue policy — pure decision functions for how the TUI
  * injection queue (`pendingInjections`) interacts with user-message flushing.
@@ -94,5 +95,5 @@ export function minimaxCompactQueueSuppressesPromptReady(
   cliId: string | undefined,
   pendingRawInputs: readonly { content: string }[],
 ): boolean {
-  return (cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli') && pendingRawInputs.some(input => input.content.trim() === '/compact');
+  return (cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && pendingRawInputs.some(input => isCompactCommandContent(input.content));
 }
