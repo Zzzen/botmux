@@ -179,6 +179,7 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
         undefined,
         undefined,
         context?.dispatchAttempt,
+        context?.displayText,
       );
     },
     runnerFramedInput: true,

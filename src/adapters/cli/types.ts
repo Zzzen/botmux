@@ -109,6 +109,8 @@ export type RunnerSubmissionDisposition =
  * ignore it; runner-based adapters use the immutable botmux/Lark turn id to
  * keep protocol ids separate from reply-routing ids. */
 export interface WriteInputContext {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   turnId?: string;
   /** Commit worker-side turn/write state after the adapter's pre-write input
    * checks, immediately before the actual paste. A pre-write refusal therefore

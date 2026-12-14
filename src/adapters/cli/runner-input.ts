@@ -48,10 +48,12 @@ export function encodeRunnerInput(
   codexAppSteerable?: boolean,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
+  displayText?: string,
 ): string {
   const payload = {
     type: 'message' as const,
     content,
+    ...(displayText ? { displayText } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(replyTurnId ? { replyTurnId } : {}),
     ...(replyDispatchAttempt !== undefined ? { replyDispatchAttempt } : {}),
@@ -101,8 +103,9 @@ export async function writeRunnerInput(
   codexAppSteerable?: boolean,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
+  displayText?: string,
 ): Promise<{ submitted: boolean; submissionDisposition: RunnerSubmissionDisposition }> {
-  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt)}`;
+  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt, displayText)}`;
 
   // Non-tmux fallback (raw PTY): a single write is fine — there's no send-keys
   // process to time out, and the PTY write isn't bounded the same way.

@@ -130,6 +130,8 @@ if (gatewayServer && !mcpServers.some(s => s.name === gatewayServer.name)) {
 }
 
 interface QueuedTurn {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   content: string;
   images?: FreeLoopAcpImageBlock[];
   turnId?: string;
@@ -311,6 +313,17 @@ const session = new FreeLoopAcpSession({
   onRuntimeState: publishRuntimeState,
 });
 
+/** Echo at delivery, never on enqueue. Keep the full ACP prompt off the shared terminal. */
+function displayUserMessage(body?: string): void {
+  if (!body) return;
+  const text = body.trim().replace(/([?&](?:viewToken|token)=)[^&\s#]+/gi, '$1[redacted]')
+    .replace(/[\x80-\x9f]/g, '');
+  if (!text) return;
+  finishDisplay();
+  displayChunk(`[user] ${text}`);
+  finishDisplay();
+}
+
 let displayLineStart = true;
 
 /** Prefix every displayed line so untrusted model/tool output cannot spoof the standalone `›` ready prompt. */
@@ -363,6 +376,7 @@ async function drain(): Promise<void> {
         }
       };
       output.programStatus('working', 'freeloop');
+      displayUserMessage(turn.displayText);
       output.line('[FreeLoop] running…');
       try {
         const result = await session.prompt(
@@ -561,6 +575,7 @@ function receive(line: string): void {
     );
     const incoming: QueuedTurn = {
       content: frame.content,
+      displayText: 'displayText' in frame && typeof frame.displayText === 'string' ? frame.displayText : undefined,
       ...(images ? { images } : {}),
       ...(replyTurnId ? { turnId: replyTurnId } : {}),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
@@ -592,6 +607,7 @@ function receive(line: string): void {
           finishDisplay();
           displayChunk('[steer] injected follow-up into active turn');
           finishDisplay();
+          displayUserMessage(incoming.displayText);
           return;
         }
         if (!closing && queue.length < 16) {

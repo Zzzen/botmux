@@ -4683,6 +4683,7 @@ export async function handleCommand(
                   chatId: current.chatId,
                   whiteboardId: current.session.whiteboardId,
                   substituteTrigger: current.pendingSubstituteTrigger,
+                  displayText: [current.pendingCodexAppText, ...(current.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
                   codexAppText: current.pendingCodexAppText,
                   acceptedInput: current.pendingAcceptedInput,
                   codexAppApplicationContext: current.pendingCodexAppApplicationContext,
