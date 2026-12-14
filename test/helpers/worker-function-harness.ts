@@ -330,6 +330,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // 遍历 atomcodeControlRequests；提取式 harness 的重启夹具不建模该 Map，给真实
   // 清理函数一个空 Map（no-op）。夹具显式注入时 scope 优先（resolve 首行 key in scope）。
   if (key === 'atomcodeControlRequests') return (scope.atomcodeControlRequests ??= new Map());
+  if (key === 'freeloopRunnerState') return (scope.freeloopRunnerState ??= {});
   if (key === 'freeloopControlRequests') return (scope.freeloopControlRequests ??= new Map());
   if (key === 'deferredSessionReady') return (scope.deferredSessionReady ??= []);
   if (key === 'holdDeferredSessionReadyForAuthorization') return loadWorkerFunction(key, scope);
