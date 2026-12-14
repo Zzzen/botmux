@@ -376,6 +376,7 @@ async function drain(): Promise<void> {
                 nativeSessionId = id;
                 output.marker('thread', { threadId: id });
               }
+              output.marker('freeloop_bound', { nativeSessionId: id });
               if (turn.turnId) {
                 output.marker('turn_started', {
                   turnId: turn.turnId,

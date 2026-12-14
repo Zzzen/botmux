@@ -4568,7 +4568,7 @@ export async function handleCommand(
         const agentSync = requestAgentSessionRename(ds, updated.title);
         const cliName = sessionCliDisplayName(ds);
         if (agentSync.status === 'requested') {
-          await sessionReply(rootId, t('cmd.rename.updated_requested', { title: updated.title, cliName }, loc));
+          await sessionReply(rootId, t(agentSync.cliId === 'freeloop' ? 'cmd.rename.updated_queued' : 'cmd.rename.updated_requested', { title: updated.title, cliName }, loc));
         } else if (agentSync.status === 'not_running') {
           await sessionReply(rootId, t('cmd.rename.updated_not_running', { title: updated.title }, loc));
         } else if (agentSync.status === 'unsupported') {

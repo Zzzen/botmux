@@ -57,3 +57,36 @@ createInterface({ input: process.stdin }).on('line', line => {
     rmSync(dir, { recursive: true, force: true });
   }
 }, 15000);
+
+import { FreeLoopRename } from '../src/core/freeloop-rename.js';
+
+it('holds the latest busy rename through restart until exact restore, without consuming the first input', () => {
+  const state = new FreeLoopRename();
+  const a = { cliSessionId: 'A' };
+  state.thread('A', a, 1, true);
+  state.queue('old', a);
+  state.queue('latest', a);
+  state.thread('A', a, 2, false);
+  expect(state.take(a, 2)).toBeUndefined();
+  state.thread('A', a, 2, true);
+  expect(state.take(a, 2)).toEqual({ title: 'latest', id: 'A' });
+  expect(state.take(a, 2)).toBeUndefined();
+  state.queue('stale', a);
+  state.thread('B', a, 2, true);
+  expect(state.take({ cliSessionId: 'B' }, 2)).toBeUndefined();
+  state.thread('A', { cliSessionId: 'B' }, 2, true);
+  expect(state.take(a, 2)).toBeUndefined();
+});
+
+it('targets only a fork child and waits for the actual binding', () => {
+  const state = new FreeLoopRename();
+  const parent = { cliSessionId: 'P', forkSession: true };
+  state.queue('child', parent);
+  state.thread('P', parent, 1, false);
+  expect(state.take(parent, 1)).toBeUndefined();
+  state.thread('C', parent, 1, false);
+  const child = { cliSessionId: 'C' };
+  expect(state.take(child, 1)).toBeUndefined();
+  state.thread('C', child, 1, true);
+  expect(state.take(child, 1)).toEqual({ title: 'child', id: 'C' });
+});
