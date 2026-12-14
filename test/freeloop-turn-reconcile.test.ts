@@ -1,3 +1,4 @@
+import { MinimaxFinalReceiver } from '../src/services/minimax-final-control.js';
 import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
@@ -127,10 +128,16 @@ function createControlHarness() {
     'promoteFreeLoopQueuedTurn',
     'emitTurnTerminal',
     'handleTrustedCodexAppMarker',
+    'decodeCodexAppPayload',
+    'handleAppRunnerOscMarker',
   ];
   for (const name of names) {
     scope[name] = loadWorkerFunction(name, scope);
   }
+  scope.minimaxFinalReceiver = new MinimaxFinalReceiver(payload => {
+    void scope.handleTrustedCodexAppMarker('final', payload);
+  });
+  scope.oscFinal = (value: object) => scope.handleAppRunnerOscMarker('final:' + Buffer.from(JSON.stringify(value)).toString('base64'));
   return { scope, sent, logs, observedCot };
 }
 
@@ -322,12 +329,16 @@ describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () =>
       nativeSessionId: 'fl_sess_1',
     })).toBe(true);
 
-    const finalOk = await scope.handleTrustedCodexAppMarker('final', {
+    const payload = {
       turnId: 'om_host_a',
       content: '',
       steeredTurns: [{ turnId: 'om_steered_b' }, { turnId: 'om_steered_c' }],
-    });
-    expect(finalOk).toBe(true);
+    };
+    scope.oscFinal({ ...payload, dispatchAttempt: 99 });
+    scope.oscFinal({ ...payload, turnId: 'om_stale' });
+    expect(sent.filter(m => m.type === 'turn_terminal')).toEqual([]);
+    scope.oscFinal(payload);
+    scope.oscFinal(payload);
     await Promise.resolve();
     expect(scope.activeTurnAuthority.snapshot()).toBeUndefined();
     expect(scope.queuedTypeAheadTurns).toEqual([]);
@@ -341,12 +352,16 @@ describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () =>
     scope.markActiveTurnStarted({ turnId: 'om_old_a' });
     scope.queuedTypeAheadTurns.push({ turnId: 'om_queued_b' }, { turnId: 'om_steered_c' });
 
-    const finalOk = await scope.handleTrustedCodexAppMarker('final', {
+    const payload = {
       turnId: 'om_queued_b',
       content: 'finished B',
       steeredTurns: [{ turnId: 'om_steered_c' }],
-    });
-    expect(finalOk).toBe(true);
+    };
+    scope.oscFinal({ ...payload, dispatchAttempt: 99 });
+    scope.oscFinal({ ...payload, turnId: 'om_stale' });
+    expect(sent.filter(m => m.type === 'turn_terminal')).toEqual([]);
+    scope.oscFinal(payload);
+    scope.oscFinal(payload);
     expect(scope.activeTurnAuthority.snapshot()).toBeUndefined();
     expect(scope.queuedTypeAheadTurns).toEqual([]);
     const terminals = sent.filter(m => m.type === 'turn_terminal').map(m => m.turnId);

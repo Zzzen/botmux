@@ -33483,9 +33483,29 @@ function handleAppRunnerOscMarker(body: string): void {
     }
     return;
   }
+  let owner = { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt };
+  // The runner can fail before turn_started, or finish a host already
+  // displaced by an absorbed steer. Only use identities held by the worker.
+  if (lastInitConfig?.cliId === 'freeloop' && kind === 'final' && typeof payload?.turnId === 'string'
+    && payload.turnId !== currentBotmuxTurnId) {
+    const host = freeloopRunnerState.activeTurn;
+    const next = queuedTypeAheadTurns[0];
+    if (host && host.turnId === payload.turnId && host.dispatchAttempt === payload.dispatchAttempt
+      && currentBotmuxTurnId && Array.isArray(payload.steeredTurns)
+      && payload.steeredTurns.some((member: unknown) => {
+        const entry = member as { turnId?: unknown; dispatchAttempt?: unknown } | null;
+        return entry?.turnId === currentBotmuxTurnId && entry?.dispatchAttempt === currentBotmuxDispatchAttempt;
+      })) {
+      owner = { turnId: host.turnId, dispatchAttempt: host.dispatchAttempt };
+    } else if (!host && !durableTurnInFlight && next && next.turnId === payload.turnId
+      && next.dispatchAttempt === payload.dispatchAttempt && !retiredTurnIds.has(next.turnId)
+      && !turnTerminalEmitted(next.turnId, next.dispatchAttempt)) {
+      owner = { turnId: next.turnId, dispatchAttempt: next.dispatchAttempt };
+    }
+  }
   if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') && minimaxFinalReceiver.accept(kind,
       payload && typeof payload === 'object' ? payload : undefined,
-      { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt })) return;
+      owner)) return;
   if (!payload || typeof payload !== 'object') return;
   // PR #597 routes every runner marker (thread/state/diagnostic/activity/final
   // and master's lifecycle/steer) through the single trusted handler; codex-app
