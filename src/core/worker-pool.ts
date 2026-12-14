@@ -26782,6 +26782,7 @@ function forkWorkerPrepared(
         userPrompt: prompt,
         cliInput: {
           content: prompt,
+          ...(promptPayload.displayText ? { displayText: promptPayload.displayText } : {}),
           ...(promptPayload.hookEnvelope ? { hookEnvelope: promptPayload.hookEnvelope } : {}),
           ...(promptPayload.codexAppInput
             ? { codexAppInput: promptPayload.codexAppInput }
@@ -27734,6 +27735,7 @@ function forkWorkerPrepared(
   if (queuedForkSnapshot) {
     ds.session.queuedActivationInput = {
       content: prompt,
+      ...(promptPayload.displayText ? { displayText: promptPayload.displayText } : {}),
       ...(promptCodexAppInput ? { codexAppInput: promptCodexAppInput } : {}),
       ...(promptPayload.linkRefs ? { linkRefs: promptPayload.linkRefs } : {}),
       // R4-B1: preserve the frozen steer authorization when re-parking N+1 behind

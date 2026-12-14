@@ -329,6 +329,7 @@ async function resumeRestoredPendingRepoSetup(
         turnId: setup.turnId,
         sessionBackendType: plannedOpeningBackendType(ds, cliId, bot.config),
         substituteTrigger: ds.pendingSubstituteTrigger,
+        displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
         codexAppText: ds.pendingCodexAppText,
         acceptedInput: ds.pendingAcceptedInput,
         codexAppApplicationContext: ds.pendingCodexAppApplicationContext,
@@ -1994,6 +1995,7 @@ export function buildNewTopicCliInput(
     relatedTopics?: string;
     substituteTrigger?: SubstituteTrigger;
     acceptedInput?: AcceptedCommandInput;
+    displayText?: string;
     codexAppText?: string;
     codexAppApplicationContext?: string;
     codexAppMessageContext?: string;
@@ -2180,6 +2182,7 @@ type FollowUpOpts = {
   relatedTopics?: string;
   substituteTrigger?: SubstituteTrigger;
   acceptedInput?: AcceptedCommandInput;
+  displayText?: string;
   codexAppText?: string;
   codexAppApplicationContext?: string;
   codexAppMessageContext?: string;
@@ -2857,8 +2860,7 @@ function finalizeCliTurnInput(
   userText: string,
   opts: {
     acceptedInput?: AcceptedCommandInput;
-    codexAppText?: string;
-    codexAppFollowUps?: string[];
+    displayText?: string;
     cliId?: string;
     linkRefMode?: LinkRefMode;
     linkRefSourceType?: Extract<LinkRefSourceType, 'user_message' | 'card'>;
@@ -2869,8 +2871,8 @@ function finalizeCliTurnInput(
 ): CliTurnPayload {
   // Only opt in when ingress retained the original question. A model prompt
   // can include report context, document excerpts, or generated instructions.
-  if (opts?.cliId === 'freeloop' && opts.codexAppText !== undefined) {
-    payload = { ...payload, displayText: [opts.codexAppText, ...(opts.codexAppFollowUps ?? [])].join('\n\n') };
+  if (opts?.cliId === 'freeloop' && opts.displayText?.trim()) {
+    payload = { ...payload, displayText: opts.displayText };
   }
   // Host-accepted structured input owns its exact content and caller. Keep the
   // shared LinkRefs finalization below, including when no CLI envelope is needed.
@@ -3170,6 +3172,7 @@ export function buildReforkCliInput(
     sender?: ResolvedSender;
     substituteTrigger?: SubstituteTrigger;
     acceptedInput?: AcceptedCommandInput;
+    displayText?: string;
     codexAppText?: string;
     codexAppApplicationContext?: string;
     codexAppMessageContext?: string;
@@ -3211,6 +3214,7 @@ export function buildReforkCliInput(
     attentionSendSupported: opts?.attentionSendSupported,
     linkRefSourceType: opts?.linkRefSourceType,
     substituteTrigger: opts?.substituteTrigger,
+    displayText: opts?.displayText,
     codexAppText: opts?.codexAppText,
     acceptedInput: opts?.acceptedInput,
     codexAppApplicationContext: opts?.codexAppApplicationContext,
@@ -7352,6 +7356,7 @@ async function forkOrShowRepoCard(
       promptInjection: sessionPromptInjection(ds),
       turnId: openingTurnId,
       sessionBackendType: plannedOpeningBackendType(ds, openingCliId, bot.config),
+      displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
       codexAppText: ds.pendingCodexAppText,
       acceptedInput: ds.pendingAcceptedInput,
       codexAppApplicationContext: ds.pendingCodexAppApplicationContext,

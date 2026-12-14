@@ -944,6 +944,7 @@ export async function commitRepoSelection(
               chatId: ds.chatId,
               whiteboardId: ds.session.whiteboardId,
               substituteTrigger: ds.pendingSubstituteTrigger,
+              displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
               codexAppText: ds.pendingCodexAppText,
               acceptedInput: ds.pendingAcceptedInput,
               codexAppApplicationContext: ds.pendingCodexAppApplicationContext,
