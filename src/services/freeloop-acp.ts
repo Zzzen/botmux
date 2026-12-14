@@ -598,6 +598,7 @@ class AcpConnection {
   steerCapabilityKnown = false;
   steerSupported = false;
   imageSupported = false;
+  setTitleSupported = false;
   setModelSupported = false;
   setConfigOptionSupported = false;
   sessionId?: string;
@@ -873,6 +874,18 @@ export class FreeLoopAcpSession {
     if (state) this.opts.onRuntimeState?.(state);
   }
 
+  /** Control-only operation on this connection's exact native session. */
+  async renameSession(sessionId: string, title: string): Promise<'applied' | 'unavailable' | 'error'> {
+    const conn = this.conn;
+    if (!sessionId || sessionId !== this.nativeSessionId || this.closed || !conn?.setTitleSupported
+      || conn.sessionId !== sessionId) return 'unavailable';
+    try {
+      const result = await conn.rpc('session/set_title', { sessionId, title });
+      if (this.closed || this.conn !== conn || sessionId !== this.nativeSessionId) return 'unavailable';
+      return result.title === title ? 'applied' : 'error';
+    } catch { return 'error'; }
+  }
+
   get sessionId(): string | undefined {
     return this.nativeSessionId;
   }
@@ -930,6 +943,9 @@ export class FreeLoopAcpSession {
       if (this.nativeSessionId && (!isObject(initialized.agentCapabilities) || initialized.agentCapabilities.loadSession !== true)) {
         throw new Error('FreeLoop ACP exact session restore unsupported');
       }
+      conn.setTitleSupported = isObject(initialized.agentCapabilities)
+        && isObject(initialized.agentCapabilities.sessionCapabilities)
+        && isObject(initialized.agentCapabilities.sessionCapabilities.title);
       conn.capabilitiesKnown = true;
       conn.steerCapabilityKnown = true;
       conn.steerSupported = isObject(initialized.agentCapabilities)
