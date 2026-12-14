@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createFreeLoopFrameReader, extractAttachmentImagePaths, extractFreeLoopUsage, FreeLoopAcpSession, loadLocalFreeLoopAcpImages, normalizeFreeLoopAcpMcpServers, runFreeLoopAcp, sniffFreeLoopImageMimeType, type FreeLoopAcpController } from '../src/services/freeloop-acp.js';
+import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { RunnerControlDecoder } from '../src/adapters/cli/runner-control-channel.js';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
 
@@ -412,6 +413,8 @@ describe('FreeLoop ACP transport', () => {
     });
 
     const decoder = new RunnerControlDecoder();
+    const stream = new ProgramStatusFramingStream();
+    const states: string[] = [];
     const records: Array<{ kind: string; payload: Record<string, unknown> }> = [];
     let onStarted1!: () => void;
     const waitStarted1 = new Promise<void>(r => { onStarted1 = r; });
@@ -421,6 +424,9 @@ describe('FreeLoop ACP transport', () => {
     let terminal = '';
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
+      for (const part of stream.feed(chunk)) {
+        if (part.type === 'status') states.push(part.event.state);
+      }
       terminal += decoder.push(chunk, true, body => {
         const sep = body.indexOf(':');
         if (sep < 0) return;
@@ -428,8 +434,8 @@ describe('FreeLoop ACP transport', () => {
         const payload = JSON.parse(Buffer.from(body.slice(sep + 1), 'base64').toString('utf8'));
         records.push({ kind, payload });
         if (kind === 'turn_started' && payload.turnId === 'turn-1') onStarted1();
-        if (records.filter(r => r.kind === 'final').length >= 2) onTwoFinals();
       });
+      if (records.filter(r => r.kind === 'final').length >= 2 && states.at(-1) === 'idle') onTwoFinals();
     });
 
     child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('TURN1', undefined, 'turn-1', undefined, undefined, 1)}\n`);
@@ -446,6 +452,7 @@ describe('FreeLoop ACP transport', () => {
     child.kill('SIGTERM');
     await new Promise<void>(r => child.once('close', () => r()));
 
+    expect(states).toEqual(['idle', 'working', 'working', 'idle']);
     expect(terminal.match(/\[user\] TURN[12]/g)).toEqual(['[user] TURN2']);
     expect(records.filter(r => r.kind === 'steer_accepted')).toHaveLength(0);
     const started = records.filter(r => r.kind === 'turn_started');
