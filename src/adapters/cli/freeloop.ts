@@ -160,6 +160,10 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
       }
       return args;
     },
+    buildSessionRenameFrame(title, sessionId, requestId) {
+      const payload = JSON.stringify({ type: 'rename', requestId, sessionId, title });
+      return `::botmux-freeloop:${Buffer.from(payload).toString('base64')}\n`;
+    },
     resumeRequiresCliSessionId: true,
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;
@@ -175,6 +179,7 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
         undefined,
         undefined,
         context?.dispatchAttempt,
+        context?.displayText,
       );
     },
     runnerFramedInput: true,

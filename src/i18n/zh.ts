@@ -962,6 +962,7 @@ export const messages: Record<string, string> = {
   'cmd.rename.auto_requested': '↪ 已把 /rename 交给 {cliName}，由它根据对话自动起名。\nBotmux 会话标题不变；要两边一起改，发 /rename <标题>。',
   'cmd.rename.auto_not_running': '{cliName} 当前未运行，无法自动起名。\n用法：/rename <新的会话标题>',
   'cmd.rename.auto_failed': '⚠️ 向 {cliName} 发送 /rename 失败，会话名未改。',
+  'cmd.rename.updated_queued': '✅ Botmux 会话标题已更新：{title}\n↪ {cliName} 原生同步已排队，将在会话就绪后尝试，尚未确认。',
   'cmd.rename.updated_requested': '✅ Botmux 会话标题已更新：{title}\n↪ 已向 {cliName} 发送原生改名请求。',
   'cmd.rename.updated_not_running': '✅ Botmux 会话标题已更新：{title}\nAgent 当前未运行，未修改其原生会话名。',
   'cmd.rename.updated_unsupported': '✅ Botmux 会话标题已更新：{title}\n{cliName} 暂不支持原生会话名同步。',

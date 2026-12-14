@@ -130,6 +130,8 @@ if (gatewayServer && !mcpServers.some(s => s.name === gatewayServer.name)) {
 }
 
 interface QueuedTurn {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   content: string;
   images?: FreeLoopAcpImageBlock[];
   turnId?: string;
@@ -249,7 +251,7 @@ let lastObservedEffortKey = '';
 let buffer = '';
 const queue: QueuedTurn[] = [];
 
-function emitControlMarkerIfWritable(kind: 'effort_result' | 'config_result', payload: Record<string, unknown>): void {
+function emitControlMarkerIfWritable(kind: 'effort_result' | 'config_result' | 'rename_result', payload: Record<string, unknown>): void {
   if (process.stdout.destroyed || process.stdout.writableEnded) return;
   output.marker(kind, payload);
 }
@@ -311,6 +313,17 @@ const session = new FreeLoopAcpSession({
   onRuntimeState: publishRuntimeState,
 });
 
+/** Echo at delivery, never on enqueue. Keep the full ACP prompt off the shared terminal. */
+function displayUserMessage(body?: string): void {
+  if (!body) return;
+  const text = body.trim().replace(/([?&](?:viewToken|token)=)[^&\s#]+/gi, '$1[redacted]')
+    .replace(/[\x80-\x9f]/g, '');
+  if (!text) return;
+  finishDisplay();
+  displayChunk(`[user] ${text}`);
+  finishDisplay();
+}
+
 let displayLineStart = true;
 
 /** Prefix every displayed line so untrusted model/tool output cannot spoof the standalone `›` ready prompt. */
@@ -363,6 +376,7 @@ async function drain(): Promise<void> {
         }
       };
       output.programStatus('working', 'freeloop');
+      displayUserMessage(turn.displayText);
       output.line('[FreeLoop] running…');
       try {
         const result = await session.prompt(
@@ -376,6 +390,7 @@ async function drain(): Promise<void> {
                 nativeSessionId = id;
                 output.marker('thread', { threadId: id });
               }
+              output.marker('freeloop_bound', { nativeSessionId: id });
               if (turn.turnId) {
                 output.marker('turn_started', {
                   turnId: turn.turnId,
@@ -473,6 +488,22 @@ function receive(line: string): void {
       throw new Error('invalid frame');
     }
     const obj = frame as Record<string, unknown>;
+    if (obj.type === 'rename') {
+      const { requestId, sessionId, title } = obj;
+      if (typeof requestId !== 'string') return;
+      if (closing || typeof sessionId !== 'string' || typeof title !== 'string' || !title.trim()) {
+        emitControlMarkerIfWritable('rename_result', { requestId, status: 'unavailable' });
+        return;
+      }
+      inFlightConfigUpdates += 1;
+      void session.renameSession(sessionId, title).then(status => {
+        emitControlMarkerIfWritable('rename_result', { requestId, status });
+      }).finally(() => {
+        inFlightConfigUpdates -= 1;
+        if (closing && !processing && inFlightConfigUpdates === 0) finalizeShutdown();
+      });
+      return;
+    }
     if (obj.type === 'effort' && typeof obj.requestId === 'string' && typeof obj.effort === 'string') {
       const requestId = obj.requestId;
       if (closing) {
@@ -544,6 +575,7 @@ function receive(line: string): void {
     );
     const incoming: QueuedTurn = {
       content: frame.content,
+      displayText: 'displayText' in frame && typeof frame.displayText === 'string' ? frame.displayText : undefined,
       ...(images ? { images } : {}),
       ...(replyTurnId ? { turnId: replyTurnId } : {}),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
@@ -575,6 +607,7 @@ function receive(line: string): void {
           finishDisplay();
           displayChunk('[steer] injected follow-up into active turn');
           finishDisplay();
+          displayUserMessage(incoming.displayText);
           return;
         }
         if (!closing && queue.length < 16) {

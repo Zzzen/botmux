@@ -726,6 +726,7 @@ import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { normalizeQoderCotMarker } from './services/qoder-cot.js';
+import { FreeLoopRename } from './core/freeloop-rename.js';
 import { normalizeFreeLoopCotMarker } from './services/freeloop-cot.js';
 import { t, setDefaultLocale } from './i18n/index.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
@@ -8462,6 +8463,7 @@ function adoptWriteFenceIsCurrent(fence: AdoptWriteFence): boolean {
 /** Latest requested canonical session title. Unlike a normal prompt this is an
  * administrative TUI command: never type-ahead while the agent is busy, never
  * open a model turn, and latest-wins if several renames arrive before idle. */
+const freeLoopRename = new FreeLoopRename();
 let pendingSessionRename: string | null = null;
 let nativeSessionTitleSyncInFlight: string | undefined;
 let nativeSessionTitleAppliedThreadId: string | undefined;
@@ -9832,6 +9834,7 @@ let currentTurnSteerPromoted = false;
 let currentPromotedAbsorbedTurn = false;
 let currentPromotedFromTurnId: string | undefined;
 let currentPromotedFromDispatchAttempt: number | undefined;
+const freeloopRunnerState: { activeTurn?: { turnId: string; dispatchAttempt?: number } } = {};
 interface AntigravityReconcileHint {
   textSha256: string;
   sampledTranscriptPath?: string;
@@ -12189,6 +12192,13 @@ function syncQueuedTurnsFromMarkerDisk(): boolean {
         const raw = readFileSync(markerPath, 'utf-8');
         const parsed = JSON.parse(raw);
         syncSettledAbsorbedTurnsFromParsed(parsed);
+        // IM delivery can advance the marker before the native runner has
+        // accepted a steer or emitted its host final. Only the live runner
+        // owns this transition. Reattach still imports its initial identity.
+        if (typeof lastInitConfig !== 'undefined' && lastInitConfig?.cliId === 'freeloop'
+          && currentBotmuxTurnId && parsed?.turnId !== currentBotmuxTurnId
+          && !isPromptReady && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)
+          && queuedTypeAheadTurns.some(t => t.turnId === parsed?.turnId)) return;
         if (parsed && typeof parsed.turnId === 'string' && parsed.turnId && (parsed.turnId !== currentBotmuxTurnId || ((typeof backend === 'undefined' || !backend || ('isReattach' in backend && backend.isReattach === true)) && (activeTurnAuthority.snapshot() ? !activeAuthorityMatchesMarker(parsed) : !activeTurnAuthority.matchesLastRelease(parsed))))) {
           const markerSettled = typeof workerSessionEventScope?.isExecutionSettled === 'function'
             && workerSessionEventScope.isExecutionSettled(
@@ -12328,6 +12338,35 @@ function advanceQueuedTypeAheadTurn(reason: string): boolean {
   publishSandboxRelayCapability();
   cancelAntigravityFoldedReconcilePending();
   log(`Advanced active turn (${reason}): ${prevTurnId?.slice(0, 12)} -> ${currentBotmuxTurnId?.slice(0, 12)} (remaining queued: ${queuedTypeAheadTurns.length})`);
+  return true;
+}
+
+function promoteFreeLoopQueuedTurn(
+  targetTurnId: string,
+  targetAttempt: number | undefined,
+  reason: string,
+): boolean {
+  if (durableTurnInFlight) return false;
+  const idx = queuedTypeAheadTurns.findIndex(q =>
+    q.turnId === targetTurnId && (targetAttempt === undefined || q.dispatchAttempt === targetAttempt));
+  if (idx < 0) return false;
+  const prevTurnId = currentBotmuxTurnId;
+  if (prevTurnId && prevTurnId !== targetTurnId) {
+    markTurnRetired(prevTurnId);
+  }
+  retireSkippedQueuedPrefix(idx);
+  const next = queuedTypeAheadTurns[idx]!;
+  queuedTypeAheadTurns.splice(0, idx + 1);
+  setCaptureIdentity(next.turnId, next.dispatchAttempt, next.turnCallerOpenId);
+  currentBotmuxLinkRefMode = next.linkRefMode;
+  currentVcMeetingImTurnOrigin = next.vcMeetingImTurnOrigin;
+  currentTurnSteerPromoted = true;
+  currentPromotedAbsorbedTurn = false;
+  rememberQueuedTurnAdvanceForPendingReady(prevTurnId);
+  markActiveTurnStarted(next);
+  writeCliPidMarker();
+  publishSandboxRelayCapability();
+  log(`Advanced FreeLoop active turn (${reason}): ${prevTurnId?.slice(0, 12) ?? '-'} -> ${currentBotmuxTurnId?.slice(0, 12) ?? '-'} (remaining queued: ${queuedTypeAheadTurns.length})`);
   return true;
 }
 
@@ -32292,6 +32331,16 @@ async function handleTrustedCodexAppMarker(
     else send({ type: 'atomcode_config_result', ...resultFields });
     return true;
   }
+  if (kind === 'freeloop_bound' && lastInitConfig?.cliId === 'freeloop') {
+    if (!payload.nativeSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId) return false;
+    freeLoopRename.thread(lastInitConfig.cliSessionId!, lastInitConfig, cliSpawnGeneration, true);
+    return true;
+  }
+  if (kind === 'rename_result' && lastInitConfig?.cliId === 'freeloop') {
+    if (typeof payload.requestId !== 'string' || !['applied', 'unavailable', 'error'].includes(String(payload.status))) return false;
+    log(`FreeLoop native rename ${payload.status} (${payload.requestId})`);
+    return true;
+  }
   if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'freeloop') {
     if (typeof payload.requestId !== 'string') return false;
     const expectedKind = kind === 'effort_result' ? 'effort' : 'config';
@@ -32487,6 +32536,9 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
   if (kind === 'thread' && typeof payload.threadId === 'string') {
+    if (lastInitConfig?.cliId === 'freeloop' && payload.threadId) {
+      freeLoopRename.thread(payload.threadId, lastInitConfig, cliSpawnGeneration, false);
+    }
     if (lastInitConfig?.forkSession && payload.threadId && payload.threadId !== lastInitConfig.cliSessionId) {
       lastInitConfig.forkSession = false;
     }
@@ -32507,12 +32559,22 @@ async function handleTrustedCodexAppMarker(
       ? queuedTypeAheadTurns.find(q => q.turnId === startedTurnId && (startedAttempt === undefined || q.dispatchAttempt === startedAttempt))
       : undefined;
     if (!matchesCurrent && !matchedQueued) return false;
+    const resolvedAttempt = matchesCurrent ? currentBotmuxDispatchAttempt : matchedQueued!.dispatchAttempt;
+    if (matchedQueued && typeof promoteFreeLoopQueuedTurn === 'function') {
+      promoteFreeLoopQueuedTurn(matchedQueued.turnId, matchedQueued.dispatchAttempt, 'freeloop_turn_started');
+    }
+    if (typeof freeloopRunnerState !== 'undefined') {
+      freeloopRunnerState.activeTurn = {
+        turnId: startedTurnId,
+        ...(resolvedAttempt !== undefined ? { dispatchAttempt: resolvedAttempt } : {}),
+      };
+    }
     acknowledgeNativeInputConsumed(
       startedTurnId,
       'freeloop_acp_prompt',
       startedNativeSessionId,
       undefined,
-      matchesCurrent ? currentBotmuxDispatchAttempt : matchedQueued!.dispatchAttempt,
+      resolvedAttempt,
     );
     return true;
   }
@@ -32527,20 +32589,30 @@ async function handleTrustedCodexAppMarker(
     const steeredNativeSessionId = typeof payload.nativeSessionId === 'string' && payload.nativeSessionId
       ? payload.nativeSessionId : undefined;
     if (!steeredTurnId || !hostTurnId || steeredTurnId === hostTurnId) return false;
-    if (hostTurnId !== currentBotmuxTurnId) return false;
-    if (hostAttempt !== undefined && hostAttempt !== currentBotmuxDispatchAttempt) return false;
+    const matchesCurrentHost = hostTurnId === currentBotmuxTurnId
+      && (hostAttempt === undefined || hostAttempt === currentBotmuxDispatchAttempt);
+    const runnerActive = typeof freeloopRunnerState !== 'undefined' ? freeloopRunnerState.activeTurn : undefined;
+    const matchesRunnerHost = !!runnerActive
+      && hostTurnId === runnerActive.turnId
+      && (hostAttempt === undefined || hostAttempt === runnerActive.dispatchAttempt);
+    if (!matchesCurrentHost && !matchesRunnerHost) return false;
+    const resolvedHostAttempt = matchesCurrentHost ? currentBotmuxDispatchAttempt : runnerActive?.dispatchAttempt;
     const matchedQueued = queuedTypeAheadTurns.find(q =>
       q.turnId === steeredTurnId && (steeredAttempt === undefined || q.dispatchAttempt === steeredAttempt));
-    if (!matchedQueued) return false;
+    const matchesCurrentSteered = !matchedQueued
+      && matchesRunnerHost
+      && steeredTurnId === currentBotmuxTurnId
+      && (steeredAttempt === undefined || steeredAttempt === currentBotmuxDispatchAttempt);
+    if (!matchedQueued && !matchesCurrentSteered) return false;
     acknowledgeNativeInputConsumed(
       steeredTurnId,
       'freeloop_acp_steer',
       steeredNativeSessionId,
       undefined,
-      matchedQueued.dispatchAttempt,
+      matchedQueued ? matchedQueued.dispatchAttempt : currentBotmuxDispatchAttempt,
       {
         hostTurnId,
-        ...(currentBotmuxDispatchAttempt !== undefined ? { hostDispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+        ...(resolvedHostAttempt !== undefined ? { hostDispatchAttempt: resolvedHostAttempt } : {}),
       },
     );
     send({
@@ -32922,6 +32994,7 @@ async function handleTrustedCodexAppMarker(
     let linkRefMode: 'observe' | 'enabled' | undefined;
     let codexAppDispatchId: string | undefined;
     let codexAppDispatchHandle: number | undefined;
+    let freeloopReconciledHostTurn: { turnId: string; dispatchAttempt?: number } | undefined;
     if (isCodexAppCliId(lastInitConfig?.cliId)) {
       // flushPending may finish writing N+1 before final N arrives.  Attribute
       // only from the immutable worker-owned FIFO head; currentBotmuxTurnId is
@@ -32987,31 +33060,83 @@ async function handleTrustedCodexAppMarker(
       // exactly one extra logical slot but keeps awaiting=true / never publishes
       // ready; only the real final clears awaiting. See the post-commit block.
     } else {
-      // Mira/Mir retain their terminal OSC control path and do not use the
-      // Codex App serial dispatch FIFO.
+      // Mira/Mir/FreeLoop retain their terminal OSC control path and do not use
+      // the Codex App serial dispatch FIFO.
       const identity = resolveCodexAppFinalTurnIdentity(
         payload,
         currentBotmuxTurnId,
         `${lastInitConfig?.cliId ?? 'app'}-${Date.now()}`,
       );
+      const markerDispatchAttempt = typeof payload.dispatchAttempt === 'number'
+        && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
+        ? payload.dispatchAttempt
+        : undefined;
       if (!identity.ok) {
-        log(
-          `${cliName()} rejected final marker with mismatched turn `
-          + `(marker=${identity.markerTurnId.substring(0, 12)}, `
-          + `current=${identity.currentBotmuxTurnId?.substring(0, 12) ?? '-'})`,
-        );
-        return false;
+        let reconciledTurnId: string | undefined;
+        if (lastInitConfig?.cliId === 'freeloop') {
+          const markerTurnId = identity.markerTurnId;
+          // Case 1: runner completed a queued turn whose turn_started had not
+          // yet advanced currentBotmuxTurnId.
+          const matchedQueued = !durableTurnInFlight
+            ? queuedTypeAheadTurns.find(q =>
+              q.turnId === markerTurnId && (markerDispatchAttempt === undefined || q.dispatchAttempt === markerDispatchAttempt))
+            : undefined;
+          if (matchedQueued && typeof promoteFreeLoopQueuedTurn === 'function'
+            && promoteFreeLoopQueuedTurn(matchedQueued.turnId, matchedQueued.dispatchAttempt, 'freeloop_final')) {
+            reconciledTurnId = matchedQueued.turnId;
+            nativeTurnId = markerTurnId;
+            dispatchAttempt = matchedQueued.dispatchAttempt;
+          } else if (currentBotmuxTurnId && Array.isArray(payload.steeredTurns)) {
+            // Case 2: mid-turn `botmux send --response-kind final` already
+            // advanced currentBotmuxTurnId via PID marker to a turn steered
+            // into this host turn.
+            const matchedSteeredCurrent = payload.steeredTurns.some((raw: unknown) => {
+              if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+              const rec = raw as Record<string, unknown>;
+              const memberTurnId = typeof rec.turnId === 'string' && rec.turnId ? rec.turnId : undefined;
+              const memberAttempt = typeof rec.dispatchAttempt === 'number'
+                && Number.isInteger(rec.dispatchAttempt) && rec.dispatchAttempt >= 0
+                ? rec.dispatchAttempt : undefined;
+              return memberTurnId === currentBotmuxTurnId
+                && (memberAttempt === undefined || memberAttempt === currentBotmuxDispatchAttempt);
+            });
+            const host = typeof freeloopRunnerState !== 'undefined' ? freeloopRunnerState.activeTurn : undefined;
+            if (matchedSteeredCurrent && host?.turnId === markerTurnId && host.dispatchAttempt === markerDispatchAttempt) {
+              reconciledTurnId = currentBotmuxTurnId;
+              nativeTurnId = markerTurnId;
+              dispatchAttempt = currentBotmuxDispatchAttempt;
+              freeloopReconciledHostTurn = {
+                turnId: markerTurnId,
+                ...(markerDispatchAttempt !== undefined ? { dispatchAttempt: markerDispatchAttempt } : {}),
+              };
+              log(
+                `${cliName()} reconciled final marker for host turn ${markerTurnId.substring(0, 12)} `
+                + `with steered current turn ${currentBotmuxTurnId.substring(0, 12)}`,
+              );
+            }
+          }
+        }
+        if (!reconciledTurnId) {
+          log(
+            `${cliName()} rejected final marker with mismatched turn `
+            + `(marker=${identity.markerTurnId.substring(0, 12)}, `
+            + `current=${identity.currentBotmuxTurnId?.substring(0, 12) ?? '-'})`,
+          );
+          return false;
+        }
+        turnId = reconciledTurnId;
+      } else {
+        ({ turnId, nativeTurnId } = identity);
+        if (payload.dispatchAttempt !== undefined
+            && payload.dispatchAttempt !== currentBotmuxDispatchAttempt) {
+          log(
+            `${cliName()} rejected final marker with mismatched dispatch attempt `
+            + `(marker=${String(payload.dispatchAttempt)}, current=${currentBotmuxDispatchAttempt ?? '-'})`,
+          );
+          return false;
+        }
+        dispatchAttempt = currentBotmuxDispatchAttempt;
       }
-      ({ turnId, nativeTurnId } = identity);
-      if (payload.dispatchAttempt !== undefined
-          && payload.dispatchAttempt !== currentBotmuxDispatchAttempt) {
-        log(
-          `${cliName()} rejected final marker with mismatched dispatch attempt `
-          + `(marker=${String(payload.dispatchAttempt)}, current=${currentBotmuxDispatchAttempt ?? '-'})`,
-        );
-        return false;
-      }
-      dispatchAttempt = currentBotmuxDispatchAttempt;
     }
     if (nativeTurnId && nativeTurnId !== turnId) {
       log(`${cliName()} native turn ${nativeTurnId.substring(0, 12)} mapped to botmux turn ${turnId.substring(0, 12)}`);
@@ -33222,25 +33347,49 @@ async function handleTrustedCodexAppMarker(
       finalContent, status: outcome.status, nativeGatewayCore: isNativeGatewayCoreProcess(), cliId: lastInitConfig?.cliId,
     });
     const freeloopSteeredMembers: Array<{ turnId: string; dispatchAttempt?: number }> = [];
-    if (lastInitConfig?.cliId === 'freeloop' && Array.isArray(payload.steeredTurns)) {
-      const seen = new Set<string>();
-      for (const raw of payload.steeredTurns) {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-        const rec = raw as Record<string, unknown>;
-        const memberTurnId = typeof rec.turnId === 'string' && rec.turnId ? rec.turnId : undefined;
-        const memberAttempt = typeof rec.dispatchAttempt === 'number' && Number.isInteger(rec.dispatchAttempt) && rec.dispatchAttempt >= 0
-          ? rec.dispatchAttempt : undefined;
-        if (!memberTurnId || memberTurnId === turnId) continue;
-        const matched = queuedTypeAheadTurns.find(q =>
-          q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt));
-        if (!matched) continue;
-        const dedupKey = `${matched.turnId}\0${matched.dispatchAttempt ?? ''}`;
-        if (seen.has(dedupKey)) continue;
-        seen.add(dedupKey);
-        freeloopSteeredMembers.push({
-          turnId: matched.turnId,
-          ...(matched.dispatchAttempt !== undefined ? { dispatchAttempt: matched.dispatchAttempt } : {}),
-        });
+    if (lastInitConfig?.cliId === 'freeloop') {
+      if (typeof freeloopRunnerState !== 'undefined') {
+        freeloopRunnerState.activeTurn = undefined;
+      }
+      if (Array.isArray(payload.steeredTurns)) {
+        const seen = new Set<string>();
+        for (const raw of payload.steeredTurns) {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+          const rec = raw as Record<string, unknown>;
+          const memberTurnId = typeof rec.turnId === 'string' && rec.turnId ? rec.turnId : undefined;
+          const memberAttempt = typeof rec.dispatchAttempt === 'number' && Number.isInteger(rec.dispatchAttempt) && rec.dispatchAttempt >= 0
+            ? rec.dispatchAttempt : undefined;
+          if (!memberTurnId || memberTurnId === turnId) continue;
+          const matched = queuedTypeAheadTurns.find(q =>
+            q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt));
+          if (!matched) continue;
+          const dedupKey = `${matched.turnId}\0${matched.dispatchAttempt ?? ''}`;
+          if (seen.has(dedupKey)) continue;
+          seen.add(dedupKey);
+          freeloopSteeredMembers.push({
+            turnId: matched.turnId,
+            ...(matched.dispatchAttempt !== undefined ? { dispatchAttempt: matched.dispatchAttempt } : {}),
+          });
+        }
+      }
+    }
+    if (freeloopReconciledHostTurn) {
+      inflightInputs.retireTurn(freeloopReconciledHostTurn.turnId);
+      if (!turnTerminalEmitted(freeloopReconciledHostTurn.turnId, freeloopReconciledHostTurn.dispatchAttempt)) {
+        emitTurnTerminal(
+          freeloopReconciledHostTurn.turnId,
+          outcome.status,
+          outcome.errorCode,
+          freeloopReconciledHostTurn.dispatchAttempt,
+          silenceDisposition,
+          undefined,
+          completedAtMs,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { absorbedTurnIds: [turnId, ...freeloopSteeredMembers.map(member => member.turnId)] },
+        );
       }
     }
     emitTurnTerminal(
@@ -33255,10 +33404,22 @@ async function handleTrustedCodexAppMarker(
       undefined,
       undefined,
       undefined,
-      freeloopSteeredMembers.length > 0
-        ? { absorbedTurnIds: freeloopSteeredMembers.map(member => member.turnId) }
-        : undefined,
+      freeloopReconciledHostTurn
+        ? {
+          absorbedIntoTurnId: freeloopReconciledHostTurn.turnId,
+          ...(freeloopReconciledHostTurn.dispatchAttempt !== undefined
+            ? { absorbedIntoDispatchAttempt: freeloopReconciledHostTurn.dispatchAttempt }
+            : {}),
+          absorbedCoverage: 'host_execution',
+        }
+        : freeloopSteeredMembers.length > 0
+          ? { absorbedTurnIds: freeloopSteeredMembers.map(member => member.turnId) }
+          : undefined,
     );
+    const absorbedHostTurnId = freeloopReconciledHostTurn?.turnId ?? turnId;
+    const absorbedHostDispatchAttempt = freeloopReconciledHostTurn
+      ? freeloopReconciledHostTurn.dispatchAttempt
+      : dispatchAttempt;
     for (const member of freeloopSteeredMembers) {
       inflightInputs.retireTurn(member.turnId);
       emitTurnTerminal(
@@ -33274,8 +33435,8 @@ async function handleTrustedCodexAppMarker(
         undefined,
         undefined,
         {
-          absorbedIntoTurnId: turnId,
-          ...(dispatchAttempt !== undefined ? { absorbedIntoDispatchAttempt: dispatchAttempt } : {}),
+          absorbedIntoTurnId: absorbedHostTurnId,
+          ...(absorbedHostDispatchAttempt !== undefined ? { absorbedIntoDispatchAttempt: absorbedHostDispatchAttempt } : {}),
           absorbedCoverage: 'host_execution',
         },
       );
@@ -33337,9 +33498,29 @@ function handleAppRunnerOscMarker(body: string): void {
     }
     return;
   }
+  let owner = { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt };
+  // The runner can fail before turn_started, or finish a host already
+  // displaced by an absorbed steer. Only use identities held by the worker.
+  if (lastInitConfig?.cliId === 'freeloop' && kind === 'final' && typeof payload?.turnId === 'string'
+    && payload.turnId !== currentBotmuxTurnId) {
+    const host = freeloopRunnerState.activeTurn;
+    const next = queuedTypeAheadTurns[0];
+    if (host && host.turnId === payload.turnId && host.dispatchAttempt === payload.dispatchAttempt
+      && currentBotmuxTurnId && Array.isArray(payload.steeredTurns)
+      && payload.steeredTurns.some((member: unknown) => {
+        const entry = member as { turnId?: unknown; dispatchAttempt?: unknown } | null;
+        return entry?.turnId === currentBotmuxTurnId && entry?.dispatchAttempt === currentBotmuxDispatchAttempt;
+      })) {
+      owner = { turnId: host.turnId, dispatchAttempt: host.dispatchAttempt };
+    } else if (!host && !durableTurnInFlight && next && next.turnId === payload.turnId
+      && next.dispatchAttempt === payload.dispatchAttempt && !retiredTurnIds.has(next.turnId)
+      && !turnTerminalEmitted(next.turnId, next.dispatchAttempt)) {
+      owner = { turnId: next.turnId, dispatchAttempt: next.dispatchAttempt };
+    }
+  }
   if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') && minimaxFinalReceiver.accept(kind,
       payload && typeof payload === 'object' ? payload : undefined,
-      { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt })) return;
+      owner)) return;
   if (!payload || typeof payload !== 'object') return;
   // PR #597 routes every runner marker (thread/state/diagnostic/activity/final
   // and master's lifecycle/steer) through the single trusted handler; codex-app
@@ -35318,7 +35499,10 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (cliEmitsExplicitTurnTerminal && displacedTurnsTracked) {
     promptReadyDisplacedTurns.length = 0;
   }
-  if (beforeMarkerSync.releaseActiveTurnAuthority && !readyContinuesTurn && !holdKeepsAuthority) {
+  const freeloopIdleScreenConfirmed = lastInitConfig?.cliId === 'freeloop'
+    && source === 'screen'
+    && !durableTurnInFlight;
+  if ((beforeMarkerSync.releaseActiveTurnAuthority || freeloopIdleScreenConfirmed) && !readyContinuesTurn && !holdKeepsAuthority) {
     const activeBeforeRelease = typeof activeTurnAuthority !== 'undefined'
       && typeof activeTurnAuthority?.snapshot === 'function'
       ? activeTurnAuthority.snapshot()
@@ -35372,12 +35556,27 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (typeof settlePendingLocalPassthroughTurns === 'function') {
     settlePendingLocalPassthroughTurns();
   }
+  if (freeloopIdleScreenConfirmed) {
+    if (typeof freeloopRunnerState !== 'undefined') {
+      freeloopRunnerState.activeTurn = undefined;
+    }
+    if (queuedTypeAheadTurns.length > 0) {
+      const staleQueued = queuedTypeAheadTurns.slice();
+      for (const record of staleQueued) {
+        dropQueuedTurnRecord(record.turnId, record.dispatchAttempt, {
+          tombstone: record.dispatchAttempt === undefined,
+        });
+      }
+      writeCliPidMarker();
+      log(`FreeLoop reached idle prompt with ${staleQueued.length} stale queued type-ahead turn(s) — cleared before ready`);
+    }
+  }
   const beforeSyncTurnId = currentBotmuxTurnId;
   const beforeSyncDispatchAttempt = currentBotmuxDispatchAttempt;
-  const syncedFromDisk = syncQueuedTurnsFromMarkerDisk();
+  const syncedFromDisk = freeloopIdleScreenConfirmed ? false : syncQueuedTurnsFromMarkerDisk();
   let advancedQueuedTurn = beforeSyncTurnId !== currentBotmuxTurnId
     || beforeSyncDispatchAttempt !== currentBotmuxDispatchAttempt;
-  if (readyTransition(syncedFromDisk).advanceQueuedTurn) {
+  if (!freeloopIdleScreenConfirmed && readyTransition(syncedFromDisk).advanceQueuedTurn) {
     advancedQueuedTurn = true;
     advanceQueuedTypeAheadTurn('prompt_ready');
   }
@@ -37671,14 +37870,19 @@ async function flushPending(): Promise<void> {
     && traexTerminalInputBlocked(adapterInputHandle(backend));
   const administrativeInputReady = !reattachSteerFence
     && (!codexRpcEngine || !hybridRpcTurnBlocksAdministrativeInput());
-  const sessionRenameReady = isPromptReady && administrativeInputReady && pendingSessionRename !== null && !traexNativeCommandBlocked;
+  if (cliAdapter.buildSessionRenameFrame && lastInitConfig && pendingSessionRename !== null) {
+    freeLoopRename.queue(pendingSessionRename, lastInitConfig);
+    pendingSessionRename = null;
+  }
+  const framedRenameReady = !!cliAdapter.buildSessionRenameFrame && !!lastInitConfig && freeLoopRename.ready(lastInitConfig, cliSpawnGeneration);
+  const sessionRenameReady = isPromptReady && administrativeInputReady && (pendingSessionRename !== null || framedRenameReady) && !traexNativeCommandBlocked;
   const rawInputReady = isPromptReady && administrativeInputReady && pendingRawInputs.length > 0 && !traexNativeCommandBlocked;
   const adoptInputReady = isPromptReady && administrativeInputReady && lastInitConfig?.adoptMode === true && pendingAdoptMessages.length > 0;
   let supportedSessionRenameReady = sessionRenameReady;
   const renameOnRemoteBackend = effectiveBackendType === 'riff'
     || effectiveBackendType === 'mojo'
     || effectiveBackendType === 'remote-runner';
-  if (sessionRenameReady && (!cliAdapter.buildSessionRenameCommand || renameOnRemoteBackend)) {
+  if (sessionRenameReady && ((!cliAdapter.buildSessionRenameCommand && !cliAdapter.buildSessionRenameFrame) || renameOnRemoteBackend)) {
     pendingSessionRename = null;
     supportedSessionRenameReady = false;
     log(`Ignoring native session rename — unsupported by ${cliName()}${renameOnRemoteBackend ? ` on ${effectiveBackendType} backend` : ''}`);
@@ -37846,11 +38050,25 @@ async function flushPending(): Promise<void> {
       await deliverRawInput(raw, true);
       return;
     }
-    if (supportedSessionRenameReady && pendingSessionRename !== null && backend && cliAdapter) {
+    if (supportedSessionRenameReady && backend && cliAdapter) {
       if (sessionInputBlocksDeliveryNow()) {
         holdNativeInputForHardBlock();
         return;
       }
+      if (cliAdapter.buildSessionRenameFrame) {
+        const intent = lastInitConfig && freeLoopRename.take(lastInitConfig, cliSpawnGeneration);
+        if (intent) {
+          const requestId = randomUUID();
+          try {
+            if (backend.write(cliAdapter.buildSessionRenameFrame(intent.title, intent.id, requestId)) === false) {
+              log(`Runner rename refused (${requestId})`);
+            }
+          } catch { log(`Runner rename write failed (${requestId})`); }
+        }
+        setImmediate(() => void flushPending());
+        return;
+      }
+      if (pendingSessionRename === null) return;
       const title = pendingSessionRename;
       const buildRename = cliAdapter.buildSessionRenameCommand!;
       const renameBackend = backend;
@@ -38345,6 +38563,7 @@ async function flushPending(): Promise<void> {
       let retiredAfterAdmission = false;
       let retiredBeforeSubmit = false;
       let webWireWriteRefused = false;
+      let waitForFreeLoopReady = false;
       let reattachSteerWriteRefused = false;
       let submissionPreparationFailed = false;
       // Remote-runner, RPC and Codex App runner input bypass the composer.
@@ -38385,6 +38604,17 @@ async function flushPending(): Promise<void> {
         syncQueuedTurnsFromMarkerDisk();
 
         let currentTurnFinalDelivered = currentTurnHasFinalEvidence();
+        // A tool can publish the IM final while FreeLoop is still running the
+        // host prompt. Rotating capture now would reject that prompt's eventual
+        // ACP final, and steering into it could consume an already-closed reply.
+        // Check at the write edge because delivery can race the submission lock.
+        if (lastInitConfig?.cliId === 'freeloop' && currentTurnFinalDelivered
+          && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
+          && currentBotmuxTurnId && item.turnId && item.turnId !== currentBotmuxTurnId
+          && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+          waitForFreeLoopReady = true;
+          throw new SubmissionWriteError('Waiting for FreeLoop native completion', undefined, false);
+        }
         if (currentTurnFinalDelivered && queuedTypeAheadTurns.length > 0) {
           advanceQueuedTypeAheadTurnAfterFinal();
           currentTurnFinalDelivered = currentTurnHasFinalEvidence();
@@ -39066,6 +39296,7 @@ async function flushPending(): Promise<void> {
               {
                 turnId: item.turnId,
                 dispatchAttempt: item.dispatchAttempt,
+                ...(item.displayText ? { displayText: item.displayText } : {}),
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {
                   // The adapter's asynchronous precheck may outlive its CLI
                   // generation. Refuse before committing ANY global turn state
@@ -39230,12 +39461,19 @@ async function flushPending(): Promise<void> {
           log('Retained definitely-unwritten input behind the dirty Web terminal wire');
           break;
         }
-        if (err instanceof SubmissionWriteError && err.retainPendingInput && writeContinuationIsCurrent()) {
+        if ((waitForFreeLoopReady || (err instanceof SubmissionWriteError && err.retainPendingInput))
+          && writeContinuationIsCurrent()) {
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
           if (writeContinuationIsCurrent() && pendingMessages[0] === item) {
-            scheduleFinalTransitionRetry(item, writeContinuationIsCurrent, writeGeneration);
+            if (waitForFreeLoopReady) {
+              // Normal prompt-ready drains the queue. Replay only if the edge
+              // arrived while this flush still held the mutex.
+              if (isPromptReady) queueMicrotask(() => { void flushPending(); });
+            } else {
+              scheduleFinalTransitionRetry(item, writeContinuationIsCurrent, writeGeneration);
+            }
           }
           break;
         }
@@ -40134,6 +40372,7 @@ function sendToPty(
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
     foreignBotInput?: true;
+    displayText?: string;
     codexAppInput?: CodexAppTurnInput;
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
@@ -40192,6 +40431,7 @@ function sendToPty(
     ...(opts.steerSenderOpenId ? { steerSenderOpenId: opts.steerSenderOpenId } : {}),
     ...(opts.queuedActivationToken ? { queuedActivationToken: opts.queuedActivationToken } : {}),
     ...(opts.mojoLivePatch ? { mojoLivePatch: opts.mojoLivePatch } : {}),
+    ...(opts.displayText ? { displayText: opts.displayText } : {}),
     ...(opts.codexAppInput ? { codexAppInput: opts.codexAppInput } : {}),
     ...(opts.nativeSessionTitle ? { nativeSessionTitle: opts.nativeSessionTitle } : {}),
     ...(opts.nativeSessionTitlePrompt ? { nativeSessionTitlePrompt: opts.nativeSessionTitlePrompt } : {}),
@@ -51345,6 +51585,7 @@ async function spawnCliBody(
     setCaptureIdentity(undefined, undefined);
     currentBotmuxLinkRefMode = undefined;
     queuedTypeAheadTurns = [];
+    freeloopRunnerState.activeTurn = undefined;
     if (typeof settledAbsorbedTurnsByKey !== 'undefined') settledAbsorbedTurnsByKey.clear();
     if (typeof absorbedMarkerWrittenAtMsByKey !== 'undefined') absorbedMarkerWrittenAtMsByKey.clear();
     foldedTypeAheadTurn = undefined;
@@ -51987,6 +52228,7 @@ function killCli(opts: {
   setCaptureIdentity(undefined, undefined);
   currentBotmuxLinkRefMode = undefined;
   queuedTypeAheadTurns = [];
+  freeloopRunnerState.activeTurn = undefined;
   if (typeof settledAbsorbedTurnsByKey !== 'undefined') settledAbsorbedTurnsByKey.clear();
   if (typeof absorbedMarkerWrittenAtMsByKey !== 'undefined') absorbedMarkerWrittenAtMsByKey.clear();
   foldedTypeAheadTurn = undefined;
@@ -58334,6 +58576,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             trustedController: msg.trustedController,
             ...((!!(msg.turnId && parseScheduledTurnId(msg.turnId)) || inputForcesSerialTurn({ trustedCaller: msg.trustedCaller }))
               ? { queueAfterActiveTurn: true as const } : {}),
+            displayText: msg.promptDisplayText,
             codexAppInput: effectivePromptCodexAppInput,
             // Thread the root's steer authorization so ordered pre-final steer can
             // fold follow-ups into THIS turn (the runner's canSteer requires the
@@ -59088,6 +59331,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // turn whose `botmux send` could sneak its sentAtMs past this
           // turn's markTimeMs and falsely suppress its fallback.
           const inputCommitted = sendToPty(content, msg.turnId, {
+            displayText: msg.displayText,
             scheduledRun: msg.scheduledRun,
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
             ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
@@ -59682,7 +59926,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         lastInitConfig.nativeSessionTitlePrompt = undefined;
       }
       stopNativeSessionTitleSync();
-      pendingSessionRename = msg.title;
+      if (lastInitConfig?.cliId === 'freeloop') freeLoopRename.queue(msg.title, lastInitConfig);
+      else pendingSessionRename = msg.title;
       log(`Queued native session rename: ${msg.title}`);
       void flushPending();
       break;

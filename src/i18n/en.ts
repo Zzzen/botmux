@@ -964,6 +964,7 @@ export const messages: Record<string, string> = {
   'cmd.rename.auto_requested': '↪ Sent /rename to {cliName}; it will name the session from the conversation.\nThe Botmux session title is unchanged; send /rename <title> to set both.',
   'cmd.rename.auto_not_running': '{cliName} is not running, so it cannot name the session.\nUsage: /rename <new session title>',
   'cmd.rename.auto_failed': '⚠️ Failed to send /rename to {cliName}; the session name was not changed.',
+  'cmd.rename.updated_queued': '✅ Botmux session title updated: {title}\n↪ Native sync queued for {cliName}. Best effort after session binding, not yet confirmed.',
   'cmd.rename.updated_requested': '✅ Botmux session title updated: {title}\n↪ Sent a native rename request to {cliName}.',
   'cmd.rename.updated_not_running': '✅ Botmux session title updated: {title}\nThe agent is not running, so its native session name was not changed.',
   'cmd.rename.updated_unsupported': '✅ Botmux session title updated: {title}\n{cliName} does not support native session-name sync yet.',
