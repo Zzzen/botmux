@@ -249,7 +249,7 @@ let lastObservedEffortKey = '';
 let buffer = '';
 const queue: QueuedTurn[] = [];
 
-function emitControlMarkerIfWritable(kind: 'effort_result' | 'config_result', payload: Record<string, unknown>): void {
+function emitControlMarkerIfWritable(kind: 'effort_result' | 'config_result' | 'rename_result', payload: Record<string, unknown>): void {
   if (process.stdout.destroyed || process.stdout.writableEnded) return;
   output.marker(kind, payload);
 }
@@ -473,6 +473,22 @@ function receive(line: string): void {
       throw new Error('invalid frame');
     }
     const obj = frame as Record<string, unknown>;
+    if (obj.type === 'rename') {
+      const { requestId, sessionId, title } = obj;
+      if (typeof requestId !== 'string') return;
+      if (closing || typeof sessionId !== 'string' || typeof title !== 'string' || !title.trim()) {
+        emitControlMarkerIfWritable('rename_result', { requestId, status: 'unavailable' });
+        return;
+      }
+      inFlightConfigUpdates += 1;
+      void session.renameSession(sessionId, title).then(status => {
+        emitControlMarkerIfWritable('rename_result', { requestId, status });
+      }).finally(() => {
+        inFlightConfigUpdates -= 1;
+        if (closing && !processing && inFlightConfigUpdates === 0) finalizeShutdown();
+      });
+      return;
+    }
     if (obj.type === 'effort' && typeof obj.requestId === 'string' && typeof obj.effort === 'string') {
       const requestId = obj.requestId;
       if (closing) {

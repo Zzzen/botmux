@@ -32292,6 +32292,11 @@ async function handleTrustedCodexAppMarker(
     else send({ type: 'atomcode_config_result', ...resultFields });
     return true;
   }
+  if (kind === 'rename_result' && lastInitConfig?.cliId === 'freeloop') {
+    if (typeof payload.requestId !== 'string' || !['applied', 'unavailable', 'error'].includes(String(payload.status))) return false;
+    log(`FreeLoop native rename ${payload.status} (${payload.requestId})`);
+    return true;
+  }
   if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'freeloop') {
     if (typeof payload.requestId !== 'string') return false;
     const expectedKind = kind === 'effort_result' ? 'effort' : 'config';
@@ -37678,7 +37683,7 @@ async function flushPending(): Promise<void> {
   const renameOnRemoteBackend = effectiveBackendType === 'riff'
     || effectiveBackendType === 'mojo'
     || effectiveBackendType === 'remote-runner';
-  if (sessionRenameReady && (!cliAdapter.buildSessionRenameCommand || renameOnRemoteBackend)) {
+  if (sessionRenameReady && ((!cliAdapter.buildSessionRenameCommand && !cliAdapter.buildSessionRenameFrame) || renameOnRemoteBackend)) {
     pendingSessionRename = null;
     supportedSessionRenameReady = false;
     log(`Ignoring native session rename — unsupported by ${cliName()}${renameOnRemoteBackend ? ` on ${effectiveBackendType} backend` : ''}`);
@@ -37852,6 +37857,21 @@ async function flushPending(): Promise<void> {
         return;
       }
       const title = pendingSessionRename;
+      if (cliAdapter.buildSessionRenameFrame) {
+        // A framed rename never opens a model turn or consumes a new TUI prompt.
+        pendingSessionRename = null;
+        const sid = lastInitConfig?.cliSessionId;
+        if (sid && !lastInitConfig?.forkSession && !lastInitConfig?.adoptMode) {
+          const requestId = randomUUID();
+          try {
+            if (backend.write(cliAdapter.buildSessionRenameFrame(title, sid, requestId)) === false) {
+              log(`Runner rename refused (${requestId})`);
+            }
+          } catch { log(`Runner rename write failed (${requestId})`); }
+        } else log('Runner rename skipped: no owned native session');
+        setImmediate(() => void flushPending());
+        return;
+      }
       const buildRename = cliAdapter.buildSessionRenameCommand!;
       const renameBackend = backend;
       const renameGeneration = cliSpawnGeneration;

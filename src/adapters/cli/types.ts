@@ -1479,6 +1479,8 @@ export interface CliAdapter {
    *  by the daemon. Undefined means this adapter has no proven native rename
    *  command and must never receive a best-guess slash command. */
   buildSessionRenameCommand?(title: string): string;
+  /** Runner control frame (including delimiter). Never type as a TUI command. */
+  buildSessionRenameFrame?(title: string, sessionId: string, requestId: string): string;
 
   /** Where the native rename typed by `buildSessionRenameCommand` stands, read
    *  from the backend's current viewport (and cursor when the backend reports
