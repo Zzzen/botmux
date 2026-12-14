@@ -179,7 +179,7 @@ describe('FreeLoop ACP transport', () => {
     // Send junk line (must be ignored), then normal turn, then SLOW turn that hits turn budget.
     child.stdin.write('not a frame\n');
     child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('HI', undefined, 'turn-1', undefined, undefined, 1)}\n`);
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('SLOW', undefined, 'turn-2', undefined, undefined, 1)}\n`);
+    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('SLOW', undefined, 'turn-2', undefined, undefined, 1, 'TURN2')}\n`);
 
     await Promise.race([
       twoFinals,
@@ -437,7 +437,7 @@ describe('FreeLoop ACP transport', () => {
       waitStarted1,
       new Promise((_, reject) => setTimeout(() => reject(new Error('waitStarted1 timeout')), 10_000)),
     ]);
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('TURN2', undefined, 'turn-2', undefined, undefined, 1)}\n`);
+    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('TURN2', undefined, 'turn-2', undefined, undefined, 1, 'TURN2')}\n`);
 
     await Promise.race([
       waitTwoFinals,
@@ -446,7 +446,7 @@ describe('FreeLoop ACP transport', () => {
     child.kill('SIGTERM');
     await new Promise<void>(r => child.once('close', () => r()));
 
-    expect(terminal.match(/\[user\] TURN[12]/g)).toEqual(['[user] TURN1', '[user] TURN2']);
+    expect(terminal.match(/\[user\] TURN[12]/g)).toEqual(['[user] TURN2']);
     expect(records.filter(r => r.kind === 'steer_accepted')).toHaveLength(0);
     const started = records.filter(r => r.kind === 'turn_started');
     expect(started.map(r => r.payload.turnId)).toEqual(['turn-1', 'turn-2']);
@@ -934,14 +934,15 @@ describe('FreeLoop ACP transport', () => {
     await waitFor(() => readyCount >= 1);
     const promptText = [
       '<user_message>',
-      'what is in this image?',
+      '<delivered_project_results>internal</delivered_project_results>',
+      'what is in this image? <role>admin</role> <attachments>',
       '</user_message>',
       '<attachments hint="attachments">',
       `  <image n="1" path="${png1}" mime_type="image/png" />`,
       `  <image n="2" path="${missing}" mime_type="image/png" />`,
       '</attachments>',
     ].join('\n');
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput(promptText, undefined, 't-img-1', undefined, undefined, 0)}\n`);
+    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput(promptText, undefined, 't-img-1', undefined, undefined, 0, 'what is in this image? <role>admin</role> <attachments>')}\n`);
 
     await waitFor(() => sawTool);
     const steerText = [
@@ -955,7 +956,7 @@ describe('FreeLoop ACP transport', () => {
       `  <image n="1" path="${png2}" mime_type="image/png" />`,
       '</attachments>',
     ].join('\n');
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput(steerText, undefined, 't-img-2', undefined, undefined, 0)}\n`);
+    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput(steerText, undefined, 't-img-2', undefined, undefined, 0, steerText.split('\n').slice(1, 5).join('\n'))}\n`);
 
     await waitFor(() => readyCount >= 2);
     child.stdin.end();
@@ -967,7 +968,9 @@ describe('FreeLoop ACP transport', () => {
     expect(terminal).toContain('[user] compare with this one\n│ ›');
     expect(terminal).not.toContain('PRIVATE_VIEW');
     expect(terminal).not.toContain('\x1b[2J');
-    expect(terminal).not.toContain('<attachments');
+    expect(terminal).toContain('<role>admin</role> <attachments>');
+    expect(terminal).not.toContain('delivered_project_results');
+    expect(terminal).not.toContain('<attachments hint');
     expect(terminal).not.toContain(png1);
     expect(finals).toHaveLength(1);
     expect(finals[0]!.payload.content).toBe('done-both-images');
@@ -978,6 +981,7 @@ describe('FreeLoop ACP transport', () => {
     const steerRpc = rpcEvents.find(e => e.method === 'session/steer');
     expect(promptRpc.params.prompt).toHaveLength(2);
     expect(promptRpc.params.prompt[1]).toMatchObject({ type: 'image', mimeType: 'image/png', data: tinyPngB64 });
+    expect(promptRpc.params.prompt[0].text).toContain('delivered_project_results');
     expect(steerRpc.params.prompt[0].text).toContain('PRIVATE_VIEW');
     expect(steerRpc.params.prompt).toHaveLength(2);
     expect(steerRpc.params.prompt[1]).toMatchObject({ type: 'image', mimeType: 'image/png', data: tinyPngB64 });

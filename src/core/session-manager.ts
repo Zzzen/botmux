@@ -2857,6 +2857,8 @@ function finalizeCliTurnInput(
   userText: string,
   opts: {
     acceptedInput?: AcceptedCommandInput;
+    codexAppText?: string;
+    codexAppFollowUps?: string[];
     cliId?: string;
     linkRefMode?: LinkRefMode;
     linkRefSourceType?: Extract<LinkRefSourceType, 'user_message' | 'card'>;
@@ -2865,6 +2867,11 @@ function finalizeCliTurnInput(
     attachments?: LarkAttachment[];
   } | undefined,
 ): CliTurnPayload {
+  // Only opt in when ingress retained the original question. A model prompt
+  // can include report context, document excerpts, or generated instructions.
+  if (opts?.cliId === 'freeloop' && opts.codexAppText !== undefined) {
+    payload = { ...payload, displayText: [opts.codexAppText, ...(opts.codexAppFollowUps ?? [])].join('\n\n') };
+  }
   // Host-accepted structured input owns its exact content and caller. Keep the
   // shared LinkRefs finalization below, including when no CLI envelope is needed.
   if (opts?.acceptedInput) {

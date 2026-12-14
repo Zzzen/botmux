@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /** Long-lived Botmux framed stdin/OSC bridge around a persistent FreeLoop ACP v1 server (`freeloop acp`). */
 import { delimiter, dirname, resolve } from 'node:path';
-import { stripBotmuxEnvelopeBlocks, unwrapBotmuxTaskTags } from './utils/prompt-display-strip.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { isCompactCommandContent } from './core/passthrough-commands.js';
 import { rewriteFreeLoopCompactPrompt } from './services/freeloop-compact.js';
@@ -131,6 +130,8 @@ if (gatewayServer && !mcpServers.some(s => s.name === gatewayServer.name)) {
 }
 
 interface QueuedTurn {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   content: string;
   images?: FreeLoopAcpImageBlock[];
   turnId?: string;
@@ -313,12 +314,8 @@ const session = new FreeLoopAcpSession({
 });
 
 /** Echo at delivery, never on enqueue. Keep the full ACP prompt off the shared terminal. */
-function displayUserMessage(content: string): void {
-  const visible = unwrapBotmuxTaskTags(stripBotmuxEnvelopeBlocks(content));
-  const start = visible.indexOf('<user_message>');
-  const end = visible.lastIndexOf('</user_message>');
-  if ((start >= 0 || end >= 0) && (start < 0 || end < start)) return;
-  const body = start < 0 ? visible : visible.slice(start + '<user_message>'.length, end);
+function displayUserMessage(body?: string): void {
+  if (!body) return;
   const text = body.trim().replace(/([?&](?:viewToken|token)=)[^&\s#]+/gi, '$1[redacted]')
     .replace(/[\x80-\x9f]/g, '');
   if (!text) return;
@@ -379,7 +376,7 @@ async function drain(): Promise<void> {
         }
       };
       output.programStatus('working', 'freeloop');
-      displayUserMessage(turn.content);
+      displayUserMessage(turn.displayText);
       output.line('[FreeLoop] running…');
       try {
         const result = await session.prompt(
@@ -561,6 +558,7 @@ function receive(line: string): void {
     );
     const incoming: QueuedTurn = {
       content: frame.content,
+      displayText: 'displayText' in frame && typeof frame.displayText === 'string' ? frame.displayText : undefined,
       ...(images ? { images } : {}),
       ...(replyTurnId ? { turnId: replyTurnId } : {}),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
@@ -592,7 +590,7 @@ function receive(line: string): void {
           finishDisplay();
           displayChunk('[steer] injected follow-up into active turn');
           finishDisplay();
-          displayUserMessage(incoming.content);
+          displayUserMessage(incoming.displayText);
           return;
         }
         if (!closing && queue.length < 16) {
