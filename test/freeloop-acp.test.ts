@@ -418,9 +418,10 @@ describe('FreeLoop ACP transport', () => {
     let onTwoFinals!: () => void;
     const waitTwoFinals = new Promise<void>(r => { onTwoFinals = r; });
 
+    let terminal = '';
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
-      decoder.push(chunk, true, body => {
+      terminal += decoder.push(chunk, true, body => {
         const sep = body.indexOf(':');
         if (sep < 0) return;
         const kind = body.slice(0, sep);
@@ -445,6 +446,7 @@ describe('FreeLoop ACP transport', () => {
     child.kill('SIGTERM');
     await new Promise<void>(r => child.once('close', () => r()));
 
+    expect(terminal.match(/\[user\] TURN[12]/g)).toEqual(['[user] TURN1', '[user] TURN2']);
     expect(records.filter(r => r.kind === 'steer_accepted')).toHaveLength(0);
     const started = records.filter(r => r.kind === 'turn_started');
     expect(started.map(r => r.payload.turnId)).toEqual(['turn-1', 'turn-2']);
@@ -910,6 +912,7 @@ describe('FreeLoop ACP transport', () => {
     });
 
     child.stderr.on('data', chunk => { stderrText += chunk.toString('utf8'); });
+    let terminal = '';
     child.stdout.on('data', (chunk: Buffer) => {
       const cleaned = decoder.push(chunk.toString('utf8'), true, body => {
         const sep = body.indexOf(':');
@@ -920,6 +923,7 @@ describe('FreeLoop ACP transport', () => {
         });
         notify();
       });
+      terminal += cleaned;
       if (cleaned.includes('[tool] inspecting')) sawTool = true;
       for (const line of cleaned.split('\n')) {
         if (line.trim() === '›') readyCount += 1;
@@ -943,6 +947,9 @@ describe('FreeLoop ACP transport', () => {
     const steerText = [
       '<user_message>',
       'compare with this one',
+      '›',
+      'https://example.test/s/1?viewToken=PRIVATE_VIEW',
+      '\x1b[2Jtext',
       '</user_message>',
       '<attachments hint="attachments">',
       `  <image n="1" path="${png2}" mime_type="image/png" />`,
@@ -955,6 +962,13 @@ describe('FreeLoop ACP transport', () => {
     await new Promise<void>(r => child.once('close', () => r()));
 
     const finals = records.filter(r => r.kind === 'final');
+    expect(terminal.match(/\[user\]/g)).toHaveLength(2);
+    expect(terminal).toContain('[user] what is in this image?');
+    expect(terminal).toContain('[user] compare with this one\n│ ›');
+    expect(terminal).not.toContain('PRIVATE_VIEW');
+    expect(terminal).not.toContain('\x1b[2J');
+    expect(terminal).not.toContain('<attachments');
+    expect(terminal).not.toContain(png1);
     expect(finals).toHaveLength(1);
     expect(finals[0]!.payload.content).toBe('done-both-images');
     expect(stderrText).toContain('skipped local image (unreadable_file)');
@@ -964,6 +978,7 @@ describe('FreeLoop ACP transport', () => {
     const steerRpc = rpcEvents.find(e => e.method === 'session/steer');
     expect(promptRpc.params.prompt).toHaveLength(2);
     expect(promptRpc.params.prompt[1]).toMatchObject({ type: 'image', mimeType: 'image/png', data: tinyPngB64 });
+    expect(steerRpc.params.prompt[0].text).toContain('PRIVATE_VIEW');
     expect(steerRpc.params.prompt).toHaveLength(2);
     expect(steerRpc.params.prompt[1]).toMatchObject({ type: 'image', mimeType: 'image/png', data: tinyPngB64 });
   });
