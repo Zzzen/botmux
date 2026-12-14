@@ -38345,6 +38345,7 @@ async function flushPending(): Promise<void> {
       let retiredAfterAdmission = false;
       let retiredBeforeSubmit = false;
       let webWireWriteRefused = false;
+      let waitForFreeLoopReady = false;
       let reattachSteerWriteRefused = false;
       let submissionPreparationFailed = false;
       // Remote-runner, RPC and Codex App runner input bypass the composer.
@@ -38385,6 +38386,17 @@ async function flushPending(): Promise<void> {
         syncQueuedTurnsFromMarkerDisk();
 
         let currentTurnFinalDelivered = currentTurnHasFinalEvidence();
+        // A tool can publish the IM final while FreeLoop is still running the
+        // host prompt. Rotating capture now would reject that prompt's eventual
+        // ACP final, and steering into it could consume an already-closed reply.
+        // Check at the write edge because delivery can race the submission lock.
+        if (lastInitConfig?.cliId === 'freeloop' && currentTurnFinalDelivered
+          && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
+          && currentBotmuxTurnId && item.turnId && item.turnId !== currentBotmuxTurnId
+          && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+          waitForFreeLoopReady = true;
+          throw new SubmissionWriteError('Waiting for FreeLoop native completion', undefined, false);
+        }
         if (currentTurnFinalDelivered && queuedTypeAheadTurns.length > 0) {
           advanceQueuedTypeAheadTurnAfterFinal();
           currentTurnFinalDelivered = currentTurnHasFinalEvidence();
@@ -39230,12 +39242,19 @@ async function flushPending(): Promise<void> {
           log('Retained definitely-unwritten input behind the dirty Web terminal wire');
           break;
         }
-        if (err instanceof SubmissionWriteError && err.retainPendingInput && writeContinuationIsCurrent()) {
+        if ((waitForFreeLoopReady || (err instanceof SubmissionWriteError && err.retainPendingInput))
+          && writeContinuationIsCurrent()) {
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
           if (writeContinuationIsCurrent() && pendingMessages[0] === item) {
-            scheduleFinalTransitionRetry(item, writeContinuationIsCurrent, writeGeneration);
+            if (waitForFreeLoopReady) {
+              // Normal prompt-ready drains the queue. Replay only if the edge
+              // arrived while this flush still held the mutex.
+              if (isPromptReady) queueMicrotask(() => { void flushPending(); });
+            } else {
+              scheduleFinalTransitionRetry(item, writeContinuationIsCurrent, writeGeneration);
+            }
           }
           break;
         }
