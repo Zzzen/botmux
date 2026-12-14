@@ -1,3 +1,4 @@
+import { loadWorkerFunction } from "./helpers/worker-function-harness.js";
 import { expect, it, vi } from 'vitest';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { MinimaxFinalReceiver } from '../src/services/minimax-final-control.js';
@@ -88,5 +89,37 @@ it('leaves the existing post-final rotation alone for other adapters', async () 
   s.lastInitConfig.cliId = s.cliAdapter.id = 'atomcode';
   await flush();
   expect(s.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  expect(s.currentBotmuxTurnId).toBe('delivery');
+});
+
+it('holds C when the PID marker advances to an unacknowledged steer B before A finishes', async () => {
+  const { s, flush } = liveTurn();
+  let delivered = false;
+  s.currentTurnHasFinalEvidence = () => delivered && s.currentBotmuxTurnId === 'host';
+  await flush();
+  expect(s.queuedTypeAheadTurns[0].turnId).toBe('delivery');
+  delivered = true;
+  Object.assign(s, {
+    cliPidMarker: 'marker', rpcEnginePidMarker: undefined, existsSync: () => true,
+    readFileSync: () => JSON.stringify({ turnId: 'delivery', dispatchAttempt: 1 }),
+    withPidMarkerLock: (_: string, read: () => void) => read(),
+    syncSettledAbsorbedTurnsFromParsed: vi.fn(), workerSessionEventScope: undefined,
+    retireTerminatedMarkerTurn: () => false, retireSkippedQueuedPrefix: vi.fn(),
+    rememberQueuedTurnAdvanceForPendingReady: vi.fn(),
+  });
+  s.syncQueuedTurnsFromMarkerDisk = loadWorkerFunction('syncQueuedTurnsFromMarkerDisk', s);
+  const c = { turnId: 'C', content: 'after delivery' };
+  s.pendingMessages.push(c);
+  await flush();
+  expect(s.syncSettledAbsorbedTurnsFromParsed).toHaveBeenCalled();
+  expect(s.currentBotmuxTurnId).toBe('host');
+  expect(s.pendingMessages).toEqual([c]);
+  expect(s.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  const deliver = vi.fn();
+  new MinimaxFinalReceiver(deliver).accept('final', { turnId: 'host', dispatchAttempt: 1, content: 'done' },
+    { turnId: s.currentBotmuxTurnId, dispatchAttempt: s.currentBotmuxDispatchAttempt });
+  expect(deliver).toHaveBeenCalledOnce();
+  s.turnTerminalEmitted = () => true;
+  s.syncQueuedTurnsFromMarkerDisk();
   expect(s.currentBotmuxTurnId).toBe('delivery');
 });

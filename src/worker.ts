@@ -12190,6 +12190,13 @@ function syncQueuedTurnsFromMarkerDisk(): boolean {
         const raw = readFileSync(markerPath, 'utf-8');
         const parsed = JSON.parse(raw);
         syncSettledAbsorbedTurnsFromParsed(parsed);
+        // IM delivery can advance the marker before the native runner has
+        // accepted a steer or emitted its host final. Only the live runner
+        // owns this transition. Reattach still imports its initial identity.
+        if (typeof lastInitConfig !== 'undefined' && lastInitConfig?.cliId === 'freeloop'
+          && currentBotmuxTurnId && parsed?.turnId !== currentBotmuxTurnId
+          && !isPromptReady && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)
+          && queuedTypeAheadTurns.some(t => t.turnId === parsed?.turnId)) return;
         if (parsed && typeof parsed.turnId === 'string' && parsed.turnId && (parsed.turnId !== currentBotmuxTurnId || ((typeof backend === 'undefined' || !backend || ('isReattach' in backend && backend.isReattach === true)) && (activeTurnAuthority.snapshot() ? !activeAuthorityMatchesMarker(parsed) : !activeTurnAuthority.matchesLastRelease(parsed))))) {
           const markerSettled = typeof workerSessionEventScope?.isExecutionSettled === 'function'
             && workerSessionEventScope.isExecutionSettled(
@@ -33078,7 +33085,8 @@ async function handleTrustedCodexAppMarker(
               return memberTurnId === currentBotmuxTurnId
                 && (memberAttempt === undefined || memberAttempt === currentBotmuxDispatchAttempt);
             });
-            if (matchedSteeredCurrent) {
+            const host = typeof freeloopRunnerState !== 'undefined' ? freeloopRunnerState.activeTurn : undefined;
+            if (matchedSteeredCurrent && host?.turnId === markerTurnId && host.dispatchAttempt === markerDispatchAttempt) {
               reconciledTurnId = currentBotmuxTurnId;
               nativeTurnId = markerTurnId;
               dispatchAttempt = currentBotmuxDispatchAttempt;
