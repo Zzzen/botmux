@@ -16424,7 +16424,10 @@ export function sessionReasoningControl(ds: DaemonSession): CardUsageSnapshot['r
       || (ds.initConfig?.cliId && ds.initConfig.cliId !== 'onlyloops')
       || isSharedAdoptSession(ds) || isRemoteBackendSession(ds) || ds.session.headless
       || ds.initConfig?.workflowNodeSession || isWorkflowNodeSessionMarker(ds.session.workflowNode) || ds.session.status !== 'active') return undefined;
-    const selected = ds.session.reasoningEffort;
+    // A topic pin can override the session fallback even after the worker is gone.
+    const botCfg = getBot(ds.larkAppId).config;
+    const model = resolveSessionLaunchModel(ds, botCfg);
+    const selected = resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
     const suspended = !!ds.session.suspendedColdResume;
     return {
       choices: ONLYLOOPS_REASONING_EFFORTS,

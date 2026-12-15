@@ -758,11 +758,27 @@ describe('reasoning selector card callback', () => {
     vi.mocked(pool.scheduleCardPatch).mockClear();
   });
 
+  it.each([false, true])('rejects an earlier OnlyLoops dropdown after a pin-only change (suspended=%s)', async suspended => {
+    const pool = await import('../src/core/worker-pool.js');
+    vi.mocked(pool.updateOnlyLoopsEffort).mockClear();
+    const { ds, data } = setup();
+    ds.session.cliId = 'onlyloops';
+    ds.session.reasoningEffort = 'high';
+    if (suspended) { ds.worker = null; ds.session.suspendedColdResume = true; }
+    data.action.value.expected_effort = 'high';
+    data.action.option = 'medium';
+    vi.mocked(pool.sessionReasoningControl).mockReturnValue({ choices: ['low', 'medium', 'high'], selected: 'low', pending: suspended, onlyloops: { modelPicker: !suspended } });
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(pool.updateOnlyLoopsEffort).not.toHaveBeenCalled();
+    expect(pool.setSessionReasoningEffort).not.toHaveBeenCalled();
+  });
+
   it('routes a running OnlyLoops card through ACP and accepts the first native session id', async () => {
     const pool = await import('../src/core/worker-pool.js');
     const { ds, data } = setup();
     ds.session.cliId = 'onlyloops';
-    ds.session.reasoningEffort = 'low';
+    ds.session.reasoningEffort = 'high';
     data.action.value.expected_effort = 'low';
     vi.mocked(pool.sessionReasoningControl).mockReturnValue({ choices: ['low', 'medium', 'high'], selected: 'low', pending: false, onlyloops: { modelPicker: true } });
     const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);

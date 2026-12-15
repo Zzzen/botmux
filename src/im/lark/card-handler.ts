@@ -4549,7 +4549,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (control.claude && (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId)
           || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions))) return 'unavailable' as const;
         if (control.claude?.disabledBy) return `claude_${control.claude.disabledBy}_override` as const;
-        if (value.expected_effort !== (control.claude ? control.selected ?? '' : ds.session.reasoningEffort ?? '')
+        const expectedEffort = control.claude || control.onlyloops ? control.selected : ds.session.reasoningEffort;
+        if (value.expected_effort !== (expectedEffort ?? '')
           || (control.claude && value.expected_model !== control.claude.model)) return 'stale' as const;
         const effort = control.choices.find(choice => choice === data.action?.option);
         if (!effort) return 'invalid' as const;

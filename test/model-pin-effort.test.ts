@@ -148,6 +148,22 @@ it('#5289 re-asserts the saved level once after a thinking-null clears the worke
   expect(latestPinEffortForRespawn(ds)).toEqual({});
 });
 
+it('shows the effective OnlyLoops pin live and on cold resume while retaining the session fallback', () => {
+  const { ds } = fixture('onlyloops');
+  writeSessionModelPin(ds, { model, effort: 'low', source: 'card', setBy: 'owner', setAt: new Date().toISOString() });
+  ds.activeReasoningEffort = 'low';
+  expect(ds.session.reasoningEffort).toBe('high');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: false });
+  ds.worker = null;
+  ds.session.suspendedColdResume = true;
+  ds.activeModel = undefined;
+  ds.initConfig = undefined;
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true, nextTurn: false });
+  expect(__testOnly_sessionAgentConfig(ds, bot).reasoningEffort).toBe('low');
+  writeSessionModelPin(ds, undefined);
+  expect(sessionReasoningControl(ds)?.selected).toBe('high');
+});
+
 it('offers only native OnlyLoops levels, persists a confirmed next-turn change and saves suspended preferences', async () => {
   const { ds, worker } = fixture('onlyloops');
   ds.initConfig.backendType = 'pty';
