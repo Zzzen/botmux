@@ -13,7 +13,7 @@ import { hostedIngressTurnSourceRef } from './transport/hosted-connection.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, showSessionModelPicker, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels } from './session-model-picker.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels } from './session-model-picker.js';
 import { canSaveClaudeSessionSettings, claudeAdvisorControl, sessionUsesClaudeCode, setSessionClaudeAdvisor, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
 import { applyPendingClaudeAdvisor, forgetClaudeAdvisorApplyAttempt } from '../../core/claude-advisor-apply.js';
 /**
@@ -4505,27 +4505,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.activeModel ?? ds.session.model, loc, 'session_model_pick', load, undefined, modelLabels)) } };
     }
 
-    if (actionType === 'open_session_models') {
-      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
-      const current = () => ds && operatorOpenId && canOperate(ds.larkAppId, ds.chatId, operatorOpenId)
-        && getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType) === ds
-        && value.session_id === ds.session.sessionId && !!cardMessageId && cardMessageId === ds.streamCardId
-        && value.card_nonce === ds.streamCardNonce && !isStreamingCardParkedOrPending(ds)
-        && sessionReasoningControl(ds)?.onlyloops?.modelPicker;
-      if (!ds || !operatorOpenId || !current()) {
-        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
-      }
-      if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has('/model')) {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_disabled_passthrough', undefined, loc) } };
-      }
-      const target = ds;
-      return {
-        toast: { type: 'info', content: t('card.reply_actions.model_loading', undefined, loc) },
-        afterAck: async () => {
-          if (current()) await showSessionModelPicker(target, rootId, operatorOpenId, data?.operator?.union_id, sessionReply, loc);
-        },
-      };
-    }
     if (actionType === 'set_reasoning_effort') {
       const loc = localeForBot(ds?.larkAppId ?? larkAppId);
       const warning = (key: string) => ({
@@ -6630,6 +6609,22 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!ds) {
         return { toast: { type: 'warning', content: t('card.reply_actions.session_gone', undefined, loc) } };
       }
+      const inline = actionType === 'session_model_pick' && value.stream_card_version !== undefined;
+      const currentInline = () => {
+        if (!inline) return true;
+        if (!ds || !cardMessageId || cardMessageId !== ds.streamCardId || value.session_id !== ds.session.sessionId
+          || !ds.streamCardNonce || value.card_nonce !== ds.streamCardNonce || isStreamingCardParkedOrPending(ds)) return false;
+        const control = sessionReasoningControl(ds)?.onlyloops;
+        return control?.modelPicker && value.expected_model === (control.currentModel ?? '');
+      };
+      const rejectPick = (key: string) => ({
+        toast: { type: 'warning', content: t(key, undefined, loc) },
+        // A rejected selection must not leave a live card displaying an unapplied model.
+        ...(inline && currentInline() ? {
+          card: { type: 'raw' as const, data: JSON.parse(buildStreamingCardJson(ds)) },
+        } : {}),
+      });
+      if (!currentInline()) return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
       if (actionType === 'reply_model_pick' && getBot(ds.larkAppId).config.replyCardActions !== true) {
         return { toast: { type: 'warning', content: t('card.reply_actions.disabled', undefined, loc) } };
       }
@@ -6641,14 +6636,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
         || (sessionCliId(ds) !== 'codex' && sessionCliId(ds) !== 'onlyloops' && !deps.deliverPassthroughCommand)) {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+        return rejectPick('card.reply_actions.model_unsupported');
       }
       if (!sessionAcceptsDirectCommand(ds)) {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_busy', undefined, loc) } };
+        return rejectPick('card.reply_actions.model_busy');
       }
       const slug = typeof action?.option === 'string' ? action.option : '';
       if (!MODEL_SLUG_PATTERN.test(slug)) {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+        return rejectPick('card.reply_actions.model_unsupported');
       }
       // Same catalogue terms the picker offered (same selection key + live
       // wins/static fallback); a slug not in the current list is refused even
@@ -6659,11 +6654,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const cliId = sessionCliId(ds);
       const selection = await sessionModelPickerData(ds, { includeLoad: false });
       if (!selection.models.includes(slug) || !selection.canApply()) {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+        return rejectPick('card.reply_actions.model_unsupported');
       }
       // Model discovery can yield to a business turn, permission revocation or
       // session replacement. Revalidate immediately before the synchronous send.
       if (getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType) !== ds
+        || !currentInline()
         || ds.session.status !== 'active' || ds.worker !== worker
         || ds.workerGeneration !== workerGeneration || ds.session.workerGeneration !== sessionWorkerGeneration
         || !ds.worker || ds.worker.killed
@@ -6677,11 +6673,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'warning', content: t('card.reply_actions.disabled', undefined, loc) } };
       }
       if (isSessionTransferring(ds) || !sessionAcceptsDirectCommand(ds)) {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_busy', undefined, loc) } };
+        return rejectPick('card.reply_actions.model_busy');
       }
       if (sessionCliId(ds) !== cliId
         || !cliSupportsSessionModelAction(cliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+        return rejectPick('card.reply_actions.model_unsupported');
       }
       // A bot-level `disabledPassthroughCommands: ['/model']` is authoritative
       // for the whole model-change family. The reply-card picker otherwise
@@ -6690,7 +6686,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // would bypass the blacklist and show contradictory feedback. Refuse
       // before any pin/delivery/restart side effect.
       if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has('/model')) {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_disabled_passthrough', undefined, loc) } };
+        return rejectPick('card.reply_actions.model_disabled_passthrough');
       }
       const pinError = validateModelPin({ model: slug }, { cliId, backendType: ds.session.backendType });
       if (pinError || ds.adoptedFrom || isRemoteBackendSession(ds) || isSessionRestartInFlight(ds)) {

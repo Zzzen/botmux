@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/session-store.js';
-import { updateOnlyLoopsEffort, sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
+import { getDaemonStreamingCardUsageSnapshot, updateOnlyLoopsEffort, sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
   requestSessionRestart, __testOnly_resetRestartCoordinator, __testOnly_sessionAgentConfig, latestPinEffortForRespawn } from '../src/core/worker-pool.js';
 import { clearModelPins } from '../src/core/model-pin-store.js';
 import { ModelPinBusyError } from '../src/core/model-pin.js';
@@ -148,6 +148,19 @@ it('#5289 re-asserts the saved level once after a thinking-null clears the worke
   expect(latestPinEffortForRespawn(ds)).toEqual({});
 });
 
+it('refreshes OnlyLoops card choices from the official session catalogue and isolates worker generations', async () => {
+  const { ds } = fixture('onlyloops');
+  bot.customModelsOnly = true;
+  bot.customModels = [model, 'group/neon'];
+  const control = () => getDaemonStreamingCardUsageSnapshot(ds, 'onlyloops').reasoningControl?.onlyloops;
+  await vi.waitFor(() => expect(control()?.models).toEqual([model, 'group/neon']));
+  expect(control()?.currentModel).toBe(model);
+  ds.workerGeneration++;
+  bot.customModels = ['group/new'];
+  expect(control()?.models).toBeUndefined();
+  await vi.waitFor(() => expect(control()?.models).toEqual(['group/new']));
+});
+
 it('shows the effective OnlyLoops pin live and on cold resume while retaining the session fallback', () => {
   const { ds } = fixture('onlyloops');
   writeSessionModelPin(ds, { model, effort: 'low', source: 'card', setBy: 'owner', setAt: new Date().toISOString() });
@@ -162,6 +175,22 @@ it('shows the effective OnlyLoops pin live and on cold resume while retaining th
   expect(__testOnly_sessionAgentConfig(ds, bot).reasoningEffort).toBe('low');
   writeSessionModelPin(ds, undefined);
   expect(sessionReasoningControl(ds)?.selected).toBe('high');
+});
+
+it.each(['medium', 'high'] as const)('saves %s to a different pinned OnlyLoops model while suspended', effort => {
+  const { ds } = fixture('onlyloops');
+  writeSessionModelPin(ds, { model: 'group/neon', effort: 'low', source: 'card', setBy: 'owner', setAt: new Date().toISOString() });
+  ds.worker = null;
+  ds.session.suspendedColdResume = true;
+  ds.activeModel = undefined;
+  ds.initConfig = undefined;
+  expect(ds.session.model).toBe(model);
+  expect(setSessionReasoningEffort(ds, effort, { source: 'card', setBy: 'owner' })).toBe('saved');
+  store.init(app);
+  const restored = { ...ds, session: store.getOwnedSession(ds.session.sessionId)! };
+  expect(restored.session.modelPin).toMatchObject({ model: 'group/neon', effort });
+  expect(sessionReasoningControl(restored)?.selected).toBe(effort);
+  expect(__testOnly_sessionAgentConfig(restored, bot).reasoningEffort).toBe(effort);
 });
 
 it('offers only native OnlyLoops levels, persists a confirmed next-turn change and saves suspended preferences', async () => {
