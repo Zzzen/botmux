@@ -1712,6 +1712,11 @@ export function buildStreamingCard(
     ));
   }
   const effortControl = !adoptMode && usage?.reasoningControl;
+  if (effortControl && effortControl.onlyloops?.modelPicker) {
+    morePanelButtons.push(callbackButton(t('card.reply_actions.model', undefined, locale), 'default', {
+      action: 'open_session_models', ...actionBase,
+    }));
+  }
   const hasEffortControl = !!effortControl && effortControl.choices.length > 0;
   const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   let foldedMorePanelElements: any[] | undefined;
@@ -1789,11 +1794,10 @@ export function buildStreamingCard(
   }
   if (effortControl && effortControl.choices.length > 0) {
     const claude = effortControl.claude;
-    // Keep the saved Claude selection visible while the usage line reports
-    // the live runtime. Codex continues to show the executor's current effort.
-    const candidate = claude ? effortControl.selected : usage?.reasoningEffort;
+    // Show a queued OnlyLoops selection even while the previous turn is running.
+    const candidate = claude || effortControl.onlyloops ? effortControl.selected : usage?.reasoningEffort;
     const displayedEffort = effortControl.choices.find(effort => effort === candidate)
-      ?? effortControl.choices.find(effort => effort === effortControl.selected);
+      ?? effortControl.choices.find(effort => effort === (effortControl.onlyloops ? usage?.reasoningEffort : effortControl.selected));
     const effortSelect = {
       tag: 'select_static',
       placeholder: { tag: 'plain_text', content: t('card.effort.select', undefined, locale) },

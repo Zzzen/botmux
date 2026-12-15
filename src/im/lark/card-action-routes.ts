@@ -316,6 +316,7 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   // 本群替身模式开关：写 per-bot + per-chat 运行态设置，同样过 canOperate。
   ['toggle_substitute', { denyToastKey: 'cmd.substitute.owner_only' }],
   ['quote_confirm', NO_META],
+  ['open_session_models', NO_META],
   ['set_reasoning_effort', NO_META],
   // Claude Code Advisor 下拉框：改的是本会话的持久设置并会原地重载，过 canOperate。
   ['set_claude_advisor', NO_META],

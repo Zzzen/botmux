@@ -80,8 +80,10 @@ const closeSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed', alrea
 const deliverWriteLinkCardMock = vi.fn();
 const deliverEphemeralOrReplyMock = vi.fn<typeof import('../src/core/worker-pool.js').deliverEphemeralOrReply>(async () => {});
 
+const onlyLoopsConfig = vi.fn(async (_ds: DaemonSession) => ({ status: 'applied' }));
 const writeSessionModelPinMock = vi.fn((ds: any, pin: any) => { ds.session.modelPin = pin; return true; });
 vi.mock('../src/core/worker-pool.js', () => ({
+  updateOnlyLoopsRuntimeConfig: (ds: any) => onlyLoopsConfig(ds),
   writeSessionModelPin: (ds: any, pin: any) => writeSessionModelPinMock(ds, pin),
   topicReasoningControl: (...a: any[]) => topicReasoningControlMock(...a),
   setTopicReasoningEffort: (...a: any[]) => setTopicReasoningEffortMock(...a),
@@ -450,6 +452,32 @@ describe('reply_card_menu close option', () => {
 // ─── model picker ─────────────────────────────────────────────────────────
 
 describe('reply_card_menu model option', () => {
+  it('opens the official session picker from an OnlyLoops status card and hot-switches without raw input', async () => {
+    const models = ['group/astra', 'group/neon'];
+    getBot(LARK_APP_ID).config.cliId = 'onlyloops';
+    detectModelsMock.mockResolvedValue(models);
+    sessionReasoningControlMock.mockReturnValue({ onlyloops: { modelPicker: true } });
+    const ds = makeDs({ activeModel: models[0], streamCardNonce: 'nonce', streamCardId: 'om_reply_card', sessionOverrides: { cliId: 'onlyloops', backendType: 'pty' } });
+    const deps = depsWith(ds);
+    const data = menuData('', { action: 'open_session_models', card_nonce: 'nonce' });
+    const result = await handleCardAction(data, deps, LARK_APP_ID);
+    expect(result.afterAck).toBeTypeOf('function');
+    await result.afterAck();
+    const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+    const select = card.elements.find((e: any) => e.tag === 'action').actions[0];
+    expect(select.value.action).toBe('session_model_pick');
+    expect(select.options.map((o: any) => o.value)).toContain('group/neon');
+    const pick = pickData('group/neon', undefined, 'session_model_pick');
+    pick.action.value = select.value;
+    const switched = await handleCardAction(pick, deps, LARK_APP_ID);
+    expect(switched.toast.type).toBe('success');
+    expect(onlyLoopsConfig).toHaveBeenCalledWith(ds);
+    expect(ds.session.modelPin?.model).toBe('group/neon');
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
+    ds.streamCardNonce = 'new';
+    expect((await handleCardAction(data, deps, LARK_APP_ID)).afterAck).toBeUndefined();
+  });
+
   it('posts a model picker card after ACK with the current model initialised', async () => {
     enableMenu();
     const ds = makeDs({ activeModel: 'sonnet' } as any);

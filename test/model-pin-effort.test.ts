@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/session-store.js';
-import { sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
+import { updateOnlyLoopsEffort, sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
   requestSessionRestart, __testOnly_resetRestartCoordinator, __testOnly_sessionAgentConfig, latestPinEffortForRespawn } from '../src/core/worker-pool.js';
 import { clearModelPins } from '../src/core/model-pin-store.js';
 import { ModelPinBusyError } from '../src/core/model-pin.js';
@@ -146,6 +146,28 @@ it('#5289 re-asserts the saved level once after a thinking-null clears the worke
   // The re-assertion is one-shot: a steady-state capable model returns the
   // historical empty patch again (no wire-shape change).
   expect(latestPinEffortForRespawn(ds)).toEqual({});
+});
+
+it('offers only native OnlyLoops levels, persists a confirmed next-turn change and saves suspended preferences', async () => {
+  const { ds, worker } = fixture('onlyloops');
+  ds.initConfig.backendType = 'pty';
+  ds.lastScreenStatus = 'working';
+  expect(sessionReasoningControl(ds)).toMatchObject({ choices: ['low', 'medium', 'high'], onlyloops: { modelPicker: true } });
+  const update = updateOnlyLoopsEffort(ds, 'medium', undefined, () => true, { source: 'card', setBy: 'owner' });
+  expect(worker.send.mock.calls[0][0]).toMatchObject({ type: 'onlyloops_effort', effort: 'medium' });
+  expect(ds.session.reasoningEffort).toBe('high');
+  receipt(worker, 'onlyloops_effort_result');
+  expect((await update).status).toBe('future_only');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'medium', pending: true, nextTurn: true });
+  ds.activeReasoningEffort = 'medium';
+  expect(sessionReasoningControl(ds)?.pending).toBe(false);
+  ds.worker = null; ds.session.suspendedColdResume = true;
+  expect(sessionReasoningControl(ds)?.onlyloops?.modelPicker).toBe(false);
+  expect(setSessionReasoningEffort(ds, 'low', { source: 'card', setBy: 'owner' })).toBe('saved');
+  store.init(app);
+  expect(store.getOwnedSession(ds.session.sessionId)).toMatchObject({ reasoningEffort: 'low', modelPin: { effort: 'low' } });
+  ds.initConfig.adoptMode = true;
+  expect(sessionReasoningControl(ds)).toBeUndefined();
 });
 
 it('the real suspended-session effort entry commits the later selection and pin in one SQLite write', () => {

@@ -18,7 +18,7 @@ afterEach(() => {
 
 function build(options: {
   folded?: boolean;
-  cli?: 'codex' | 'claude-code' | 'traex' | 'mojo';
+  cli?: 'onlyloops' | 'codex' | 'claude-code' | 'traex' | 'mojo';
   mode?: 'hidden' | 'screenshot';
   status?: 'working' | 'idle' | 'limited';
   adopt?: boolean;
@@ -160,6 +160,17 @@ describe('streaming-card folded layout', () => {
     expect(actions(card)).not.toContain('terminal');
     expect(actions(card)).not.toContain('get_write_link');
     expect(card.elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(false);
+  });
+
+  it('offers OnlyLoops model selection and shows the pending session effort instead of the previous turn', () => {
+    const usage = reasoningUsage({ choices: ['low', 'medium', 'high'], selected: 'medium', pending: true, nextTurn: true, onlyloops: { modelPicker: true } });
+    const panel = moreActionsPanel(build({ cli: 'onlyloops', usage }));
+    const select = reasoningSelect(panel);
+    expect(select.initial_option).toBe('medium');
+    expect(select.options.map((o: any) => o.value)).toEqual(['low', 'medium', 'high']);
+    expect(select.value).toMatchObject({ expected_effort: 'medium', cli_id: 'onlyloops', card_nonce: 'nonce' });
+    expect(actions(panel)).toContain('open_session_models');
+    expect(actions(build({ cli: 'onlyloops', usage, adopt: true }))).not.toContain('open_session_models');
   });
 
   it('nests the reasoning selector and its scope note inside More Actions using native panel elements', () => {
